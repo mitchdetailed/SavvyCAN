@@ -81,6 +81,7 @@ SavvyCAN can load and save in several formats (a few of which are listed below):
 	- Generic ID/DATA - Another CSV format. This is a very cut down format with limited information.
 	- BusMaster - This is the format output by the BusMaster CANBus program. BusMaster is an open source Windows-only somewhat clone of CANAlyzer (the 800lb gorilla in the analysis space). The ability to load and save in this format makes SavvyCAN fully capable of swapping data with BusMaster should you need to do so.
 	- Microchip - Format output by Microchip CANBus tools. Perhaps you have logs that were captured with a $100 Microchip dongle? You can load them in SavvyCAN.
+	- ASAM MDF4 (.mf4) - The measurement data format used by many professional loggers and analysis tools. Both loading and saving keep CAN FD frames, remote frames and the bus each frame came from, so captures spanning multiple buses survive the round trip. Error frames are kept as error frames with their time, bus and direction, but of the error details only a missing ACK survives. This format is optional when building SavvyCAN; if "ASAM MDF4" is missing from the file type list, your copy was built without it (see the README).
 
 There are many other formats supported. Some are only supported for writing, some only for reading. The list of supported formats is expanded every so often.
 

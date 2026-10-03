@@ -1,0 +1,28 @@
+# Expected frames in fd_dlc_table.mf4
+# Produced by independent readers (not mdflib): asammdf 8.2.9 reading each CAN_* channel with conversions
+#   applied, cross-checked against python-can 4.6.1 MF4Reader.
+# HD block: abs_time_ns=1700000000000000000 tz_offset_min=0 dst_offset_min=0 time_flags=2 (TIME_OFFSET_VALID)
+# Start time as asammdf reports it: 2023-11-14T22:13:20+00:00
+# Built with asammdf. CAN_DataFrame.DataLength stores the raw DLC code with a value-to-value
+#   conversion (cc_type 5): 0..8 -> 0..8, 9->12, 10->16, 11->20, 12->24, 13->32, 14->48, 15->64.
+#   DataBytes is a fixed 64 byte array; bytes past the converted DataLength are 0xEE filler.
+#   python-can's MF4Reader ignores the conversion and would cut the payloads to 9..15 bytes.
+# Bus numbering: BusChannel is 1-based (1, 2) -> SavvyCAN bus 0, 1.
+# Columns:
+#   abs_us_utc  absolute time, microseconds since the Unix epoch (UTC), as the reader computes it
+#   rel_us      microseconds after the HD start time
+#   bus         the raw BusChannel value stored in the file (= python-can 'channel'), see the note above
+#               for how SavvyCAN numbers it
+#   id          hex; ext 0/1 ('?' = the file does not say); type D=data R=remote E=error;
+#               fd (EDL) / brs / esi 0/1; dir Rx/Tx
+#   len         payload bytes (remote frames: requested DLC length, payload zero filled as SavvyCAN does)
+abs_us_utc,rel_us,bus,id,ext,type,fd,brs,esi,dir,len,payload
+1700000000010001,10001,1,100,0,D,1,1,0,Rx,12,4754616E7B8895A2AFBCC9D6
+1700000000020502,20502,2,18DAF110,1,D,1,0,0,Rx,16,4E5B6875828F9CA9B6C3D0DDEAF70411
+1700000000030003,30003,1,101,0,D,1,1,0,Tx,20,55626F7C8996A3B0BDCAD7E4F1FE0B1825323F4C
+1700000000040504,40504,1,102,0,D,1,0,0,Rx,24,5C697683909DAAB7C4D1DEEBF805121F2C394653606D7A87
+1700000000050005,50005,2,103,0,D,1,1,1,Rx,32,63707D8A97A4B1BECBD8E5F2FF0C192633404D5A6774818E9BA8B5C2CFDCE9F6
+1700000000060506,60506,1,1FFFFFFF,1,D,1,1,0,Rx,48,6A7784919EABB8C5D2DFECF90613202D3A4754616E7B8895A2AFBCC9D6E3F0FD0A1724313E4B5865727F8C99A6B3C0CD
+1700000000070007,70007,2,7FF,0,D,1,1,0,Rx,64,717E8B98A5B2BFCCD9E6F3000D1A2734414E5B6875828F9CA9B6C3D0DDEAF704111E2B3845525F6C798693A0ADBAC7D4E1EEFB0815222F3C495663707D8A97A4
+1700000000080508,80508,1,200,0,D,1,1,0,Rx,6,7885929FACB9
+1700000000090009,90009,2,300,0,D,0,0,0,Rx,8,7F8C99A6B3C0CDDA

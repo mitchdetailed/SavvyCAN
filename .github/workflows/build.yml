@@ -11,6 +11,9 @@ name: Build
 #   * libusb development headers, which the gs_usb/Candlelight backend links
 #     against. Windows uses the copy in third_party, Linux and macOS pick up the
 #     system one (see the unix block in SavvyCAN.pro).
+#
+# ASAM MDF4 (.mf4) support is optional (see mdf4.pri) and only the Linux job
+# builds it so far - the macOS and Windows jobs explain why next to their steps.
 on:
   push:
     branches:
@@ -23,27 +26,37 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
+      # submodules: the ASAM MDF4 (.mf4) support needs third_party/mdflib
       - name: Clone
         uses: actions/checkout@v7
+        with:
+          submodules: true
 
       # apt-get update first - without it the install can fail on a stale index.
-      # libfuse2 is what lets the packaged AppImage run.
+      # libfuse2 is what lets the packaged AppImage run. zlib1g-dev and
+      # libexpat1-dev are what mdflib links against.
       - name: Prepare Environment
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
             libxcb-xinerama0 libxcb-randr0 libxkbcommon-x11-0 libxcb-cursor0 \
-            libusb-1.0-0-dev libfuse2
+            libusb-1.0-0-dev libfuse2 zlib1g-dev libexpat1-dev
 
       - name: Prepare Qt Libraries
         uses: jurplel/install-qt-action@v4
         with:
           modules: qtserialbus qtserialport
 
+      # Builds third_party/mdflib/build/mdflib/libmdf.a for mdf4.pri. CONFIG+=mdf4
+      # in the qmake call below forces MF4 on, so a broken mdflib build fails the
+      # job loudly instead of shipping an AppImage without .mf4 support.
+      - name: Build mdflib
+        run: bash tools/build_mdflib.sh
+
       - name: Compile
         run: |
-          qmake CONFIG+=release PREFIX=/usr SavvyCAN.pro
+          qmake CONFIG+=release CONFIG+=mdf4 PREFIX=/usr SavvyCAN.pro
           make -j$(nproc)
           lrelease translations/*.ts
 
@@ -104,6 +117,9 @@ jobs:
     runs-on: macos-15-intel
 
     steps:
+      # ASAM MDF4 (.mf4) is not built here yet: tools/build_mdflib.sh supports
+      # macOS but that path is untested, so the submodule is not checked out and
+      # mdf4.pri leaves MF4 off. The DMG ships without .mf4 support for now.
       - name: Clone
         uses: actions/checkout@v7
 
@@ -166,6 +182,9 @@ jobs:
     runs-on: macos-15
 
     steps:
+      # ASAM MDF4 (.mf4) is not built here yet: tools/build_mdflib.sh supports
+      # macOS but that path is untested, so the submodule is not checked out and
+      # mdf4.pri leaves MF4 off. The DMG ships without .mf4 support for now.
       - name: Clone
         uses: actions/checkout@v7
 
@@ -228,6 +247,11 @@ jobs:
     runs-on: windows-2022
 
     steps:
+      # ASAM MDF4 (.mf4) is not built here: this job compiles with MSVC, and
+      # mdf4.pri only supports GCC-family kits (mdflib is built with MinGW by
+      # tools/build_mdflib.ps1). The submodule is not checked out, so MF4 stays
+      # off - only the local MinGW installer build (installer/build_installer.ps1)
+      # includes it.
       - name: Clone
         uses: actions/checkout@v7
 
@@ -281,6 +305,7 @@ jobs:
           }
           # HelpWindow reads applicationDirPath()/help, so the docs have to ship.
           Copy-Item -Recurse help package\help
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt package\
           Copy-Item -Recurse examples package\examples
 
           # qmltooling is the QML debugger, only ever loaded when the app is

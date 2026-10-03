@@ -15,17 +15,35 @@
 #include "utility.h"
 #include "blfhandler.h"
 
-// MDF4 support needs the mdflib submodule, build with CONFIG+=mdf4 to enable it
+// MDF4 support needs the mdflib submodule, see mdf4.pri
 #ifdef MDF4_SUPPORT
+#include <QDir>
+#include <QRandomGenerator>
+#include <QTimeZone>
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <set>
+#include <unordered_map>
+#include <mdf/canmessage.h>
 #include <mdf/mdffactory.h>
 #include <mdf/mdfwriter.h>
 #include <mdf/mdfreader.h>
 #include <mdf/mdffile.h>
+#include <mdf/mdflogstream.h>
 #include <mdf/ifilehistory.h>
 #include <mdf/iheader.h>
+#include <mdf/imdftimestamp.h>
 #include <mdf/idatagroup.h>
+#include <mdf/ichannel.h>
+#include <mdf/ichannelconversion.h>
 #include <mdf/ichannelgroup.h>
 #include <mdf/ichannelobserver.h>
+#include <mdf/isampleobserver.h>
+#include <zlib.h>
 #endif
 
 QFile FrameFileIO::continuousFile;
@@ -527,14 +545,8 @@ bool tryProbe(FileProbe probe, const QString &filename, QVector<CANFrame>* frame
     case ProbeMDF4:
 #ifdef MDF4_SUPPORT
         qDebug() << "Attempting ASAM MDF4";
-        {
-            /* MDF4 has no "is" check and reports success as "the vector is not empty", so an
-             * earlier probe that appended frames before failing would otherwise be reported
-             * here as a successful MDF4 load. Only new frames count. */
-            const qsizetype countBefore = frames->count();
-            if (FrameFileIO::loadMDF4File(filename, frames) && frames->count() > countBefore) {
-                qDebug() << "Loaded as ASAM MDF4 successfully!"; return true;
-            }
+        if (FrameFileIO::isMDF4File(filename) && FrameFileIO::loadMDF4File(filename, frames)) {
+            qDebug() << "Loaded as ASAM MDF4 successfully!"; return true;
         }
 #endif
         break;
@@ -638,18 +650,18 @@ bool FrameFileIO::autoDetectLoadFile(QString filename, QVector<CANFrame>* frames
 
     // Step 2: The extension was a dead end, so sweep everything that has not run yet. Formats that
     // match on magic numbers go first so they can claim a file before a looser text parser does.
-    // MDF4 is last because it has no cheap "is" check and can only be tested by actually loading.
 
     static const FileProbe remainingProbes[] = {
-        ProbeCanalyzerBLF, ProbeNativeCSV, ProbeWiresharkSocketCAN, ProbeWireshark,
+        ProbeCanalyzerBLF,
+#ifdef MDF4_SUPPORT
+        ProbeMDF4,
+#endif
+        ProbeNativeCSV, ProbeWiresharkSocketCAN, ProbeWireshark,
         ProbeTeslaAP, ProbeCANServer, ProbeCanalyzerASC, ProbeCRTD, ProbeTrace,
         ProbeVehicleSpy, ProbeCanDump, ProbeCARBUSAnalyzer, ProbeCANHacker,
         ProbeCabana, ProbeCANOpen, ProbeBusMasterLog, ProbePCAN, ProbeIXXAT,
         ProbeMicrochip, ProbeCANDO, ProbeKvaser, ProbeCLX000, ProbeLawicel,
         ProbeGenericCSV,
-#ifdef MDF4_SUPPORT
-        ProbeMDF4,
-#endif
     };
 
     for (FileProbe probe : remainingProbes)
@@ -5705,321 +5717,1346 @@ bool FrameFileIO::isWiresharkSocketCANFile(QString filename)
 
 //MDF4 needs the mdflib submodule. When it is not built the two entry points below
 //return false and every place that offers .mf4 to the user is compiled out as well.
+
+//An MDF file starts with an 8 byte "MDF     " identifier ("UnFinMF " while a logger still has it
+//open) followed by the version string. Cheap enough to check before mdflib ever sees the file.
+bool FrameFileIO::isMDF4File(QString filename)
+{
+    QFile file(filename);
+    if (!file.open(QIODevice::ReadOnly) || file.size() < 64) return false;
+    const QByteArray id = file.read(16);
+    if (id.size() < 16) return false;
+    if (!id.startsWith("MDF     ") && !id.startsWith("UnFinMF ")) return false;
+    return id.mid(8, 2) == "4.";
+}
+
 #ifdef MDF4_SUPPORT
 
-bool FrameFileIO::saveMDF4File(QString filename, const QVector<CANFrame>* frames)
+namespace {
+
+//SavvyCAN keeps time as TimeStamp(0, total_microseconds), but frames built with
+//TimeStamp::fromMicroSeconds() carry whole seconds separately, so always add both halves
+qint64 frameTimeUs(const CANFrame &frame)
 {
-    using namespace mdf;
+    return frame.timeStamp().seconds() * 1000000LL + frame.timeStamp().microSeconds();
+}
 
-    auto writer = MdfFactory::CreateMdfWriter(MdfWriterType::MdfConverter);
-    if (!writer->Init(filename.toStdString())) return false;
+/* mdflib opens files from a std::string, which MinGW reads in the ANSI code page, so a non-ASCII
+ * character anywhere in the path makes it open (or create) the wrong file. Open the stream from
+ * the wide path ourselves instead and hand mdflib the stream. The \\?\ prefix lifts the 260
+ * character limit as well. */
+std::filesystem::path mdfNativePath(const QString &filename)
+{
+#ifdef Q_OS_WIN
+    QString path = QDir::toNativeSeparators(QFileInfo(filename).absoluteFilePath());
+    if (path.startsWith(QLatin1String("\\\\?\\"))) {}
+    else if (path.startsWith(QLatin1String("\\\\"))) path = QLatin1String("\\\\?\\UNC\\") + path.mid(2);
+    else path = QLatin1String("\\\\?\\") + path;
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(QFile::encodeName(filename).toStdString());
+#endif
+}
 
-    auto* header = writer->Header();
-    auto* history = header->CreateFileHistory();
-    history->Time(static_cast<uint64_t>(
-        QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()) * 1000000ULL);
-    history->Description("CAN bus log converted by SavvyCAN");
-    history->ToolName("SavvyCAN");
-    history->ToolVersion("2.0");
-    history->UserName("");
+//mdflib only reports problems through its log, which goes nowhere unless something listens. A
+//damaged file can make it complain about every single record, so only pass on the first few.
+std::atomic<int> mdfLogBudget{0};
 
-    // Pre-scan: only create a RemoteFrame CG if the dataset actually contains remote frames.
-    // When there are none, mandatory_only=true gives a single-CG data group (dg_rec_id_size=0,
-    // saving 1 byte per record). When remote frames are present, mandatory_only=false adds the
-    // CAN_RemoteFrame CG so they can be stored with the correct record type.
-    const bool has_remote_frames = std::any_of(frames->cbegin(), frames->cend(),
-        [](const CANFrame& f) { return f.frameType() == QCanBusFrame::RemoteRequestFrame; });
+void installMdfLogSink()
+{
+    static const bool installed = [] {
+        mdf::MdfLogStream::SetLogFunction1([](const MdfLocation &, mdf::MdfLogSeverity severity, const std::string &text) {
+            if (severity < mdf::MdfLogSeverity::kWarning) return;
+            const int left = mdfLogBudget.fetch_sub(1, std::memory_order_relaxed);
+            if (left > 0) qWarning() << "mdflib:" << QString::fromStdString(text);
+            else if (left == 0) qWarning() << "mdflib: further messages suppressed";
+            else mdfLogBudget.store(-1, std::memory_order_relaxed);
+        });
+        return true;
+    }();
+    Q_UNUSED(installed);
+    mdfLogBudget.store(20, std::memory_order_relaxed);
+}
 
-    // Pre-scan: MLSD storage reserves exactly MaxLength bytes per record, so size it to the
-    // largest payload present (8..64) or CAN FD frames would be truncated to 8 bytes.
-    int max_payload = 8;
-    for (const auto& f : *frames)
-        max_payload = qMax(max_payload, static_cast<int>(f.payload().size()));
-    max_payload = qMin(max_payload, 64);
+/* mdflib follows the block links in a file without checking them, so a single damaged link (one
+ * flipped bit on a logger's SD card is enough) can send it round a loop forever, or spinning on a
+ * block it does not expect, with the GUI frozen and no way out. Walk the same lists it is going to
+ * walk first and refuse the file if any of them loops, leaves the file or lands on the wrong kind
+ * of block. Only metadata is read, so this costs next to nothing even on big logs. */
+class Mdf4LinkChecker
+{
+public:
+    explicit Mdf4LinkChecker(QFile &file) : mFile(file), mSize(quint64(file.size())) {}
 
-    writer->BusType(MdfBusType::CAN);
-    writer->StorageType(MdfStorageType::MlsdStorage);
-    writer->MaxLength(static_cast<size_t>(max_payload));
-    writer->MandatoryMembersOnly(!has_remote_frames);
-    writer->CreateBusLogConfiguration();
-    writer->PreTrigTime(0.0);
-    writer->CompressData(false);
+    bool check()
+    {
+        QVector<quint64> hd;
+        if (!readBlock(64, "##HD", hd) || hd.size() < 5) return false;
 
-    auto* last_dg = header->LastDataGroup();
-    if (!last_dg) return false;
-
-    auto* can_data_frame   = last_dg->GetChannelGroup("CAN_DataFrame");
-    auto* can_remote_frame = has_remote_frames ? last_dg->GetChannelGroup("CAN_RemoteFrame") : nullptr;
-    if (!can_data_frame) return false;
-    if (has_remote_frames && !can_remote_frame) return false;
-
-    if (!writer->InitMeasurement()) return false;
-
-    // Determine the measurement start time.
-    // loadMDF4File stores absolute epoch microseconds in microSeconds() (seconds()=0).
-    // Other loaders may store relative microseconds after normalizeTiming().
-    // Detect epoch-scale values: > 1e12 µs ≈ anything after 1970 + ~11.6 days.
-    qint64 time0_us = frames->isEmpty() ? 0LL : frames->first().timeStamp().microSeconds();
-    const bool epoch_timestamps = (time0_us > 1000000000000LL);
-    uint64_t base_ns;
-    if (epoch_timestamps) {
-        // Frames carry absolute epoch timestamps — use the first frame as start.
-        base_ns = static_cast<uint64_t>(time0_us) * 1000ULL;
-    } else {
-        // Relative (normalized) timestamps — anchor to current wall clock.
-        base_ns = static_cast<uint64_t>(
-            QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()) * 1000000ULL;
-        time0_us = 0LL;
+        //hd links: DG list, FH list, CH tree, AT list, EV list
+        auto dataGroup = [this](const QVector<quint64> &dg) {
+            mDataGroup = mCurrent;
+            if (dg.size() < 3) return false;
+            const QByteArray recordIdSize = readData(1);
+            if (recordIdSize.size() != 1) return false;
+            mRecordIdSize = quint8(recordIdSize[0]);
+            const QByteArray dataId = peekId(dg[2]);
+            if (dg[2] != 0 && dataId != "##DT" && dataId != "##DZ" && dataId != "##DV") mListedGroups.insert(mDataGroup);
+            if (!walkData(dg[2], true)) return false;
+            return walkList(dg[1], "##CG", [this](const QVector<quint64> &cg) {
+                if (cg.size() < 5) return false;
+                //cg_record_id, cg_cycle_count, cg_flags, cg_path_separator, reserved, cg_data_bytes, cg_inval_bytes
+                const QByteArray data = readData(32);
+                if (data.size() != 32) return false;
+                const quint16 flags = qFromLittleEndian<quint16>(data.constData() + 16);
+                const quint64 recordBytes = quint64(qFromLittleEndian<quint32>(data.constData() + 24)) + qFromLittleEndian<quint32>(data.constData() + 28);
+                //without a record id and without any bytes, records take no room and mdflib never gets past them
+                if ((flags & 0x0001) == 0 && mRecordIdSize == 0 && recordBytes == 0) return false;
+                return walkChannels(cg[1], 0) && walkList(cg[4], "##SR", [this](const QVector<quint64> &sr) {
+                    //sample reduction data is never read here, so it is only checked for loops
+                    return sr.size() < 2 || walkData(sr[1], false);
+                });
+            });
+        };
+        return walkList(hd[0], "##DG", dataGroup)
+            && walkList(hd[1], "##FH", noChildren)
+            && walkHierarchy(hd[2], 0)
+            && walkList(hd[3], "##AT", noChildren)
+            && walkList(hd[4], "##EV", noChildren);
     }
 
-    writer->StartMeasurement(base_ns);
+    //compressed data blocks found on the way, and the data group they belong to
+    struct CompressedBlock { quint64 pos; quint64 dataGroup; };
+    const QVector<CompressedBlock> &compressedBlocks() const { return mCompressed; }
+    //the furthest any block describing the file (rather than holding its data) sits
+    quint64 metadataEnd() const { return mMetadataEnd; }
+    //data groups whose data is spread over a list of blocks rather than a single one
+    const QSet<quint64> &listedGroups() const { return mListedGroups; }
 
-    int lineCounter = 0;
-    for (const auto& frame : *frames)
+private:
+    static constexpr int kMaxBlocks = 1000000;
+    static constexpr int kMaxDepth = 64;
+    static bool noChildren(const QVector<quint64> &) { return true; }
+
+    QFile &mFile;
+    quint64 mSize;
+    QSet<quint64> mSeen;
+    QSet<quint64> mConversionsOk;    //a conversion may be shared by several channels
+    QSet<quint64> mConversionPath;   //but must not lead back to itself
+    QSet<quint64> mTextOk;           //names and comments are often shared too
+    QSet<quint64> mArraysOk;
+    QSet<quint64> mCompressedSeen;
+    QSet<quint64> mListedGroups;
+    QVector<CompressedBlock> mCompressed;
+    quint64 mMetadataEnd = 0;
+    quint64 mCurrent = 0;            //block walkList() is visiting
+    quint64 mDataGroup = 0;          //data group being walked
+    quint64 mDataPos = 0;            //where the data section of the last block read starts
+    quint8 mRecordIdSize = 0;
+    int mBlocks = 0;
+
+    //id and length of the block at pos, an empty id when there is no block header there
+    QByteArray peekHeader(quint64 pos, quint64 *length = nullptr)
     {
-        lineCounter++;
-        if (lineCounter > 500) { qApp->processEvents(); lineCounter = 0; }
+        if (++mBlocks > kMaxBlocks || pos < 64 || mSize < 24 || pos > mSize - 24 || !mFile.seek(qint64(pos))) return QByteArray();
+        const QByteArray header = mFile.read(24);
+        if (header.size() != 24 || !header.startsWith("##")) return QByteArray();
+        if (length) *length = qFromLittleEndian<quint64>(header.constData() + 8);
+        return header.left(4);
+    }
 
-        // Convert frame timestamp to absolute nanoseconds using the computed base.
-        qint64 rel_us = frame.timeStamp().microSeconds() - time0_us;
-        uint64_t frame_time_ns = base_ns + static_cast<uint64_t>(rel_us) * 1000ULL;
+    QByteArray peekId(quint64 pos) { return peekHeader(pos); }
 
-        CanMessage msg;
-        msg.BusChannel(static_cast<uint8_t>(frame.bus + 1));
-        // Set MessageId first (with just the CAN ID), then ExtendedId separately.
-        // mdflib's MessageId() stores the IDE flag in bit 31; ExtendedId() sets/clears it.
-        bool extended = frame.hasExtendedFrameFormat();
-        msg.MessageId(frame.frameId());
-        msg.ExtendedId(extended);
-        msg.Dir(!frame.isReceived);  // false=Rx, true=Tx (ASAM: 0=Rx, 1=Tx)
+    //bytes from the data section of the block readBlock() read last
+    QByteArray readData(int count)
+    {
+        if (mDataPos + quint64(count) > mSize || !mFile.seek(qint64(mDataPos))) return QByteArray();
+        return mFile.read(count);
+    }
 
-        if (frame.frameType() == QCanBusFrame::RemoteRequestFrame)
+    /* mdflib reads names and comments up to the length their header claims, one byte at a time and
+     * without noticing the end of the file, so a damaged length keeps it busy for ages. Source
+     * information blocks carry names of their own. */
+    bool checkDescription(quint64 pos, bool nested = false)
+    {
+        if (pos == 0 || mTextOk.contains(pos)) return true;
+        quint64 length = 0;
+        const QByteArray id = peekHeader(pos, &length);
+        if (id == "##TX" || id == "##MD")
         {
-            msg.Rtr(true);
-            // DataBytes() sets both DataLength and DLC from the payload size.
-            // For remote frames the payload is zero-filled to the DLC length.
-            const uint8_t dlc = static_cast<uint8_t>(frame.payload().size());
-            msg.DataBytes(std::vector<uint8_t>(dlc, 0x00));
-            writer->SaveCanMessage(*can_remote_frame, frame_time_ns, msg);
+            if (length < 24 || length > mSize - pos) return false;
+        }
+        else if (id == "##SI" && !nested)
+        {
+            if (!mFile.seek(qint64(pos + 16))) return false;
+            const QByteArray countBytes = mFile.read(8);
+            if (countBytes.size() != 8) return false;
+            const quint64 count = qFromLittleEndian<quint64>(countBytes.constData());
+            if (count > 16 || pos + 24 + count * 8 > mSize) return false;
+            const QByteArray raw = mFile.read(qint64(count * 8));
+            if (raw.size() != qsizetype(count * 8)) return false;
+            for (quint64 i = 0; i < count; i++)
+                if (!checkDescription(qFromLittleEndian<quint64>(raw.constData() + i * 8), true)) return false;
+        }
+        mTextOk.insert(pos);
+        return true;
+    }
+
+    bool readBlock(quint64 pos, const char *id, QVector<quint64> &links)
+    {
+        if (++mBlocks > kMaxBlocks) return false;
+        if (pos < 64 || mSize < 24 || pos > mSize - 24 || !mFile.seek(qint64(pos))) return false;
+        const QByteArray header = mFile.read(24);
+        if (header.size() != 24 || !header.startsWith(id)) return false;
+        const quint64 length = qFromLittleEndian<quint64>(header.constData() + 8);
+        const quint64 count = qFromLittleEndian<quint64>(header.constData() + 16);
+        //the blocks walked here carry a handful of links, anything huge is a damaged header
+        if (count > 65536 || length < 24 + count * 8 || pos + 24 + count * 8 > mSize) return false;
+        const QByteArray raw = mFile.read(qint64(count * 8));
+        if (raw.size() != qsizetype(count * 8)) return false;
+        links.resize(qsizetype(count));
+        for (qsizetype i = 0; i < links.size(); i++)
+            links[i] = qFromLittleEndian<quint64>(raw.constData() + i * 8);
+        mDataPos = pos + 24 + count * 8;
+
+        //everything but the data lists and the data links points at more description (names,
+        //comments, sources, conversions), which mdflib reads before any data
+        const bool dataList = qstrcmp(id, "##DL") == 0 || qstrcmp(id, "##HL") == 0 || qstrcmp(id, "##LD") == 0;
+        const int dataLink = qstrcmp(id, "##DG") == 0 ? 2 : qstrcmp(id, "##CN") == 0 ? 5 : qstrcmp(id, "##SR") == 0 ? 1 : -1;
+        if (!dataList)
+        {
+            mMetadataEnd = qMax(mMetadataEnd, pos + length);
+            for (qsizetype i = 0; i < links.size(); i++)
+            {
+                if (i == dataLink) continue;
+                mMetadataEnd = qMax(mMetadataEnd, links[i]);
+                if (!checkDescription(links[i])) return false;
+            }
+        }
+        return true;
+    }
+
+    //a linked list whose first link is "next", like DG, CG, CN, FH, AT, EV, SR, DL and LD blocks
+    template <typename OnBlock>
+    bool walkList(quint64 pos, const char *id, OnBlock onBlock)
+    {
+        while (pos != 0)
+        {
+            if (mSeen.contains(pos)) return false;
+            mSeen.insert(pos);
+            QVector<quint64> links;
+            if (!readBlock(pos, id, links) || links.isEmpty()) return false;
+            mCurrent = pos;
+            if (!onBlock(links)) return false;
+            pos = links[0];
+        }
+        return true;
+    }
+
+    /* CN lists, the structure (CN list) or array (CA chain) each channel may own, and conversions.
+     * mdflib takes the type of a composition from its first block and then follows link 0 of every
+     * block in the chain as that type. */
+    bool walkChannels(quint64 pos, int depth)
+    {
+        if (depth > kMaxDepth) return false;
+        return walkList(pos, "##CN", [this, depth](const QVector<quint64> &cn) {
+            if (cn.size() < 6) return false;
+            if (cn[1] != 0)
+            {
+                const QByteArray child = peekId(cn[1]);
+                if (child == "##CN") { if (!walkChannels(cn[1], depth + 1)) return false; }
+                else if (child == "##CA") { if (!walkArrays(cn[1])) return false; }
+                else return false;
+            }
+            if (cn[4] != 0 && !walkConversion(cn[4], 0)) return false;
+            return walkData(cn[5], true);
+        });
+    }
+
+    //conversions nest through their inverse (always read as a conversion) and reference links
+    bool walkConversion(quint64 pos, int depth)
+    {
+        if (mConversionsOk.contains(pos)) return true;
+        if (depth > kMaxDepth || mConversionPath.contains(pos)) return false;
+        mConversionPath.insert(pos);
+        QVector<quint64> cc;
+        bool ok = readBlock(pos, "##CC", cc);
+        for (qsizetype i = 3; ok && i < cc.size(); i++)
+        {
+            if (cc[i] == 0) continue;
+            if (peekId(cc[i]) == "##CC") ok = walkConversion(cc[i], depth + 1);
+            else if (i == 3) ok = false;
+        }
+        mConversionPath.remove(pos);
+        if (ok) mConversionsOk.insert(pos);
+        return ok;
+    }
+
+    //data links lead to a single block, a header list, or a chain of data lists. collect says whether
+    //compressed blocks found here are ones the loader will read (sample reductions are not).
+    bool walkData(quint64 pos, bool collect, int depth = 0)
+    {
+        if (pos == 0) return true;
+        if (depth > kMaxDepth) return false;
+        const QByteArray id = peekId(pos);
+        auto children = [this, collect](const QVector<quint64> &list) {
+            //a block past the end of a truncated file is left for mdflib to stop at
+            for (qsizetype i = 1; i < list.size(); i++)
+                if (list[i] != 0 && peekId(list[i]) == "##DZ") addCompressed(list[i], collect);
+            return true;
+        };
+        if (id == "##HL")
+        {
+            if (mSeen.contains(pos)) return false;
+            mSeen.insert(pos);
+            QVector<quint64> hl;
+            if (!readBlock(pos, "##HL", hl) || hl.isEmpty()) return false;
+            return walkData(hl[0], collect, depth + 1);
+        }
+        if (id == "##DL") return walkList(pos, "##DL", children);
+        if (id == "##LD") return walkList(pos, "##LD", children);
+        if (id == "##SR")
+            return walkList(pos, "##SR", [this, depth](const QVector<quint64> &sr) {
+                return sr.size() < 2 || walkData(sr[1], false, depth + 1);
+            });
+        if (id == "##DZ") addCompressed(pos, collect);
+        return !id.isEmpty();
+    }
+
+    void addCompressed(quint64 pos, bool collect)
+    {
+        if (!collect || mCompressedSeen.contains(pos)) return;
+        mCompressedSeen.insert(pos);
+        mCompressed.append({ pos, mDataGroup });
+    }
+
+    //an array chain may be shared by several channels, so it gets its own loop check
+    bool walkArrays(quint64 pos)
+    {
+        const quint64 head = pos;
+        if (mArraysOk.contains(head)) return true;
+        QSet<quint64> chain;
+        while (pos != 0)
+        {
+            if (chain.contains(pos)) return false;
+            chain.insert(pos);
+            QVector<quint64> ca;
+            if (!readBlock(pos, "##CA", ca) || ca.isEmpty()) return false;
+            pos = ca[0];
+        }
+        mArraysOk.insert(head);
+        return true;
+    }
+
+    bool walkHierarchy(quint64 pos, int depth)
+    {
+        if (depth > kMaxDepth) return false;
+        return walkList(pos, "##CH", [this, depth](const QVector<quint64> &ch) {
+            return ch.size() < 2 || walkHierarchy(ch[1], depth + 1);
+        });
+    }
+};
+
+//reads link number index of the block at pos, 0 if there is no such link
+quint64 readMdf4Link(QFile &file, quint64 pos, int index)
+{
+    if (!file.seek(qint64(pos))) return 0;
+    const QByteArray header = file.read(24);
+    if (header.size() != 24) return 0;
+    if (qFromLittleEndian<quint64>(header.constData() + 16) <= quint64(index)) return 0;
+    if (!file.seek(qint64(pos + 24 + quint64(index) * 8))) return 0;
+    const QByteArray link = file.read(8);
+    return (link.size() == 8) ? qFromLittleEndian<quint64>(link.constData()) : 0;
+}
+
+/* mdflib inflates a compressed (DZ) block without checking whether that worked. A block cut off by
+ * the end of the file, or a damaged one, then turns into records full of leftover bytes, which
+ * come out as made up frames. So inflate every one of them up front to see. The good beginning of
+ * the first bad block gets served to mdflib as a plain block in its place and the file ends there,
+ * so everything up to the damage loads just like a cut off uncompressed log. */
+struct Mdf4Splice
+{
+    quint64 pos = 0;      //where the cut off block starts, 0 when nothing needs replacing
+    QByteArray block;     //what to serve from there on
+};
+
+bool checkCompressedBlocks(QFile &file, const QVector<Mdf4LinkChecker::CompressedBlock> &blocks,
+                           quint64 metadataEnd, QSet<quint64> &damagedGroups, Mdf4Splice &splice)
+{
+    const quint64 fileSize = quint64(file.size());
+    constexpr qint64 kChunk = 65536;
+    constexpr quint64 kMaxKept = 256ULL * 1024 * 1024;
+
+    struct Bad { quint64 pos; quint64 dataGroup; QByteArray type; QByteArray good; bool cutOff; };
+    QVector<Bad> bad;
+    for (const auto &block : blocks)
+    {
+        //DZ header: id, reserved, length, link count, then original block type (2 chars), zip type,
+        //reserved, zip parameter, original (inflated) length and compressed length
+        QByteArray header;
+        if (block.pos + 48 <= fileSize && file.seek(qint64(block.pos))) header = file.read(48);
+        const bool headerComplete = header.size() == 48;
+        const QByteArray originalType = headerComplete ? header.mid(24, 2) : QByteArray("DT");
+        const int zipType = headerComplete ? quint8(header[26]) : -1;
+        const quint64 originalLength = headerComplete ? qFromLittleEndian<quint64>(header.constData() + 32) : 0;
+        const quint64 compressedLength = headerComplete ? qFromLittleEndian<quint64>(header.constData() + 40) : 0;
+        const bool cutOff = !headerComplete || compressedLength > fileSize - (block.pos + 48);
+
+        //a cut off stream inflates exactly up to the cut, but a damaged one may produce wrong bytes for
+        //a while before zlib notices, so only a cut off block is worth keeping, and only plain
+        //deflate data has a usable beginning (transposed data is useless without its end)
+        bool keep = cutOff && zipType == 0;
+        QByteArray good;
+        bool streamEnd = false, broken = false;
+        quint64 produced = 0;
+        if (headerComplete)
+        {
+            z_stream zs{};
+            if (inflateInit(&zs) != Z_OK) return false;
+            QByteArray in, out(int(kChunk), 0);
+            quint64 left = qMin(compressedLength, fileSize - (block.pos + 48));
+            file.seek(qint64(block.pos + 48));
+            while (!streamEnd && !broken && left > 0)
+            {
+                in = file.read(qMin<qint64>(kChunk, qint64(left)));
+                if (in.isEmpty()) break;
+                left -= quint64(in.size());
+                zs.next_in = reinterpret_cast<Bytef *>(in.data());
+                zs.avail_in = uInt(in.size());
+                while (zs.avail_in > 0 && !streamEnd && !broken)
+                {
+                    zs.next_out = reinterpret_cast<Bytef *>(out.data());
+                    zs.avail_out = uInt(out.size());
+                    const int ret = inflate(&zs, Z_NO_FLUSH);
+                    const quint64 got = quint64(out.size()) - zs.avail_out;
+                    produced += got;
+                    if (keep)
+                    {
+                        //stop at the cap rather than skip a chunk, what is kept has to stay a prefix
+                        const quint64 room = kMaxKept - quint64(good.size());
+                        good.append(out.constData(), qsizetype(qMin(got, room)));
+                        if (got > room) keep = false;
+                    }
+                    if (produced > originalLength) broken = true;   //more than it claims to hold
+                    else if (ret == Z_STREAM_END) streamEnd = true;
+                    else if (ret != Z_OK && ret != Z_BUF_ERROR) broken = true;
+                    else if (ret == Z_BUF_ERROR && got == 0) break;
+                }
+            }
+            inflateEnd(&zs);
+        }
+        if (!cutOff && streamEnd && !broken && produced == originalLength) continue;
+
+        if (quint64(good.size()) > originalLength) good.truncate(qsizetype(originalLength));
+        bad.append({ block.pos, block.dataGroup, originalType, good, cutOff });
+    }
+    if (bad.isEmpty()) return true;
+
+    /* Serve the file up to the first bad block, then whatever of that block is good as a plain block,
+     * then nothing. mdflib reads the records up to there and stops at the end, like it does for any
+     * cut off log. That needs every block describing the file to come before the cut, which is how
+     * loggers, mdflib and SavvyCAN lay files out. Otherwise skip the data groups the bad blocks
+     * belong to. */
+    const auto first = std::min_element(bad.cbegin(), bad.cend(), [](const Bad &a, const Bad &b) { return a.pos < b.pos; });
+    if (first->pos >= metadataEnd)
+    {
+        QByteArray replacement(24, 0);
+        replacement[0] = '#';
+        replacement[1] = '#';
+        replacement[2] = first->type.size() == 2 ? first->type[0] : 'D';
+        replacement[3] = first->type.size() == 2 ? first->type[1] : 'T';
+        qToLittleEndian<quint64>(quint64(24 + first->good.size()), replacement.data() + 8);
+        splice.pos = first->pos;
+        splice.block = replacement + first->good;
+        qWarning() << (first->cutOff ? "MDF4: the file ends in the middle of a compressed block, the log is truncated"
+                                     : "MDF4: a compressed block is damaged, only the frames stored before it are loaded");
+        return true;
+    }
+    for (const Bad &b : bad) damagedGroups.insert(b.dataGroup);
+    return true;
+}
+
+/* Serves the file as it is, except that from Mdf4Splice::pos on it serves the replacement block.
+ * Unbuffered, mdflib only ever asks for whole blocks or single bytes. */
+class Mdf4SplicedBuffer : public std::streambuf
+{
+public:
+    Mdf4SplicedBuffer(std::shared_ptr<std::filebuf> file, const Mdf4Splice &splice)
+        : mFile(std::move(file)), mSplice(off_type(splice.pos)), mTail(splice.block) {}
+
+protected:
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override
+    {
+        off_type base = mPos;
+        if (dir == std::ios_base::beg) base = 0;
+        else if (dir == std::ios_base::end) base = mSplice + mTail.size();
+        if (base + off < 0) return pos_type(off_type(-1));
+        mPos = base + off;
+        return pos_type(mPos);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+    {
+        return seekoff(off_type(pos), std::ios_base::beg, which);
+    }
+
+    std::streamsize xsgetn(char *s, std::streamsize n) override
+    {
+        std::streamsize done = 0;
+        if (mPos < mSplice && n > 0)
+        {
+            const std::streamsize want = std::streamsize(qMin<off_type>(n, mSplice - mPos));
+            if (mFile->pubseekpos(pos_type(mPos), std::ios_base::in) != pos_type(mPos)) return 0;
+            const std::streamsize got = mFile->sgetn(s, want);
+            done += got;
+            mPos += got;
+            if (got < want) return done;
+        }
+        if (done < n && mPos >= mSplice && mPos < mSplice + mTail.size())
+        {
+            const std::streamsize want = std::streamsize(qMin<off_type>(n - done, mSplice + mTail.size() - mPos));
+            memcpy(s + done, mTail.constData() + (mPos - mSplice), size_t(want));
+            done += want;
+            mPos += want;
+        }
+        return done;
+    }
+
+    int_type underflow() override
+    {
+        char c;
+        const off_type at = mPos;
+        if (xsgetn(&c, 1) != 1) return traits_type::eof();
+        mPos = at;
+        return traits_type::to_int_type(c);
+    }
+
+    int_type uflow() override
+    {
+        char c;
+        return xsgetn(&c, 1) == 1 ? traits_type::to_int_type(c) : traits_type::eof();
+    }
+
+private:
+    std::shared_ptr<std::filebuf> mFile;
+    off_type mSplice;
+    QByteArray mTail;
+    off_type mPos = 0;
+};
+
+/* mdflib writes the records from a thread of its own, and a failed write there (disk full, a pulled
+ * USB stick, a dropped network share) escapes as an exception that ends the whole program. So tell
+ * mdflib every write worked, remember that one did not, and fail the save once mdflib is done.
+ * Reads after a failure get zeros for the same reason. */
+class Mdf4WriteGuard : public std::streambuf
+{
+public:
+    explicit Mdf4WriteGuard(std::shared_ptr<std::filebuf> file) : mFile(std::move(file)) {}
+    bool failed() const { return mFailed; }
+
+protected:
+    std::streamsize xsputn(const char *s, std::streamsize n) override
+    {
+        if (!mFailed && mFile->sputn(s, n) != n) mFailed = true;
+        return n;
+    }
+
+    int_type overflow(int_type c) override
+    {
+        if (!traits_type::eq_int_type(c, traits_type::eof()) && !mFailed
+            && traits_type::eq_int_type(mFile->sputc(traits_type::to_char_type(c)), traits_type::eof()))
+            mFailed = true;
+        return traits_type::not_eof(c);
+    }
+
+    std::streamsize xsgetn(char *s, std::streamsize n) override
+    {
+        if (!mFailed) return mFile->sgetn(s, n);
+        memset(s, 0, size_t(n));
+        return n;
+    }
+
+    int_type underflow() override { return mFailed ? traits_type::to_int_type(0) : mFile->sgetc(); }
+    int_type uflow() override { return mFailed ? traits_type::to_int_type(0) : mFile->sbumpc(); }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override
+    {
+        return mFile->pubseekoff(off, dir, which);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+    {
+        return mFile->pubseekpos(pos, which);
+    }
+
+    int sync() override
+    {
+        if (mFile->pubsync() != 0) mFailed = true;
+        return 0;
+    }
+
+private:
+    std::shared_ptr<std::filebuf> mFile;
+    std::atomic<bool> mFailed{false};
+};
+
+//exact name lookup - mdflib's GetChannel() matches substrings, so asking it for
+//"CAN_DataFrame.ID" also finds "CAN_DataFrame.IDE" in a file that lists that one first
+const mdf::IChannel *findChannel(const mdf::IChannelGroup &cg, const std::string &name)
+{
+    for (const auto *cn : cg.Channels())
+        if (cn != nullptr && cn->Name() == name) return cn;
+    return nullptr;
+}
+
+bool isVirtual(const mdf::IChannel &cn)
+{
+    return cn.Type() == mdf::ChannelType::VirtualData || cn.Type() == mdf::ChannelType::VirtualMaster;
+}
+
+//A virtual channel stores nothing, its value is its conversion applied to the sample index.
+//Without a conversion all it can tell us is the sample index, which is useless here.
+const mdf::IChannel *usable(const mdf::IChannel *cn)
+{
+    if (cn != nullptr && isVirtual(*cn) && cn->ChannelConversion() == nullptr) return nullptr;
+    return cn;
+}
+
+//CANedge (and others) name their groups CAN<bus>_Rx / _Tx / _IDE and may leave the matching
+//channel virtual. Used only when the channel itself is missing.
+struct Mdf4GroupNameHints
+{
+    int bus = -1;          //0 based, -1 when the name does not say
+    bool tx = false;
+    bool extended = false;
+
+    explicit Mdf4GroupNameHints(const std::string &name)
+    {
+        extended = name.find("_IDE") != std::string::npos;
+        tx = name.find("_Tx") != std::string::npos;
+        const auto can = name.find("CAN");
+        if (can == std::string::npos) return;
+        size_t end = can + 3;
+        while (end < name.size() && std::isdigit(static_cast<unsigned char>(name[end]))) end++;
+        if (end > can + 3 && end - (can + 3) <= 3)
+        {
+            const int value = std::stoi(name.substr(can + 3, end - (can + 3)));
+            if (value >= 1) bus = value - 1;
+        }
+    }
+};
+
+//Collects frames from every CAN group in the file
+struct Mdf4FrameSink
+{
+    QVector<CANFrame> *frames = nullptr;
+    qint64 startNs = 0;
+    std::vector<qsizetype> busFromChannel;  //frames whose bus came straight from a BusChannel value
+    bool sawBusZero = false;
+    quint64 dropped = 0;
+    int pump = 0;
+
+    void add(const CANFrame &frame, bool rawBus)
+    {
+        if (rawBus)
+        {
+            busFromChannel.push_back(frames->size());
+            if (frame.bus == 0) sawBusZero = true;
+        }
+        frames->append(frame);
+        //big logs take a while, keep the progress dialog alive like the other loaders do
+        if (++pump >= 20000) { pump = 0; qApp->processEvents(); }
+    }
+};
+
+/* One ASAM bus logging channel group (CAN_DataFrame, CAN_RemoteFrame or CAN_ErrorFrame), turned
+ * into CANFrames record by record as mdflib reads the data. Nothing is buffered per sample, so the
+ * cycle count a file claims (which may be garbage) never decides how much memory gets allocated. */
+class Mdf4CanGroupReader : public mdf::ISampleObserver
+{
+public:
+    enum Kind { DataFrame, RemoteFrame, ErrorFrame };
+
+    //vlsdGroup is the record id of the channel group holding the payloads, when the caller found one
+    //mdflib cannot report (it takes record id 0 to mean "no such group")
+    Mdf4CanGroupReader(const mdf::IDataGroup &dg, const mdf::IChannelGroup &cg, Kind kind,
+                       const mdf::IChannelObserver *remoteTime, Mdf4FrameSink &sink, qint64 vlsdGroup = -1)
+        : mdf::ISampleObserver(dg), mGroup(cg), mKind(kind), mHints(cg.Name()),
+          mRemoteTime(remoteTime), mSink(sink)
+    {
+        const std::string prefix = (kind == DataFrame) ? "CAN_DataFrame." : (kind == RemoteFrame) ? "CAN_RemoteFrame." : "CAN_ErrorFrame.";
+        auto channel = [&](const char *member) { return usable(findChannel(cg, prefix + member)); };
+        mTime = usable(cg.GetMasterChannel());
+        mBus = channel("BusChannel");
+        mId = channel("ID");
+        mIde = channel("IDE");
+        mDlc = channel("DLC");
+        mLength = channel("DataLength");
+        mData = channel("DataBytes");
+        mDir = channel("Dir");
+        mEdl = channel("EDL");
+        mBrs = channel("BRS");
+        mEsi = channel("ESI");
+        mErrorType = channel("ErrorType");
+
+        //only listen to this group's records (and its VLSD data records, if the payload lives there)
+        mRecordId = cg.RecordId();
+        record_id_list_.clear();
+        record_id_list_.insert(mRecordId);
+        if (mData != nullptr && mData->Type() == mdf::ChannelType::VariableLength && (mData->VlsdRecordId() > 0 || vlsdGroup >= 0))
+        {
+            mHasVlsd = true;
+            mVlsdRecordId = (vlsdGroup >= 0) ? uint64_t(vlsdGroup) : mData->VlsdRecordId();
+            record_id_list_.insert(mVlsdRecordId);
+        }
+    }
+
+    bool OnSample(uint64_t sample, uint64_t record_id, const std::vector<uint8_t> &record) override
+    {
+        /* With VLSD storage the payload arrives as a record of its own. Pair it with the frame record
+         * by sample number, whichever of the two turns up first. */
+        if (record_id == mRecordId)
+        {
+            if (!mHasVlsd) emitFrame(sample, record, nullptr);
+            else if (auto it = mPendingData.find(sample); it != mPendingData.end())
+            {
+                emitFrame(sample, record, &it->second);
+                mPendingData.erase(it);
+            }
+            else mPendingRecords.emplace(sample, record);
+        }
+        else if (mHasVlsd && record_id == mVlsdRecordId)
+        {
+            if (auto it = mPendingRecords.find(sample); it != mPendingRecords.end())
+            {
+                emitFrame(sample, it->second, &record);
+                mPendingRecords.erase(it);
+            }
+            else mPendingData.emplace(sample, record);
+        }
+        return true;
+    }
+
+    //frames whose payload never arrived (a truncated log) cannot be rebuilt
+    quint64 finish()
+    {
+        const quint64 incomplete = mPendingRecords.size();
+        mPendingRecords.clear();
+        mPendingData.clear();
+        return incomplete;
+    }
+
+    quint64 emitted() const { return mEmitted; }
+    const mdf::IChannelGroup &group() const { return mGroup; }
+
+private:
+    const mdf::IChannelGroup &mGroup;
+    Kind mKind;
+    Mdf4GroupNameHints mHints;
+    const mdf::IChannelObserver *mRemoteTime;
+    Mdf4FrameSink &mSink;
+    const mdf::IChannel *mTime = nullptr, *mBus = nullptr, *mId = nullptr, *mIde = nullptr, *mDlc = nullptr,
+                        *mLength = nullptr, *mData = nullptr, *mDir = nullptr, *mEdl = nullptr, *mBrs = nullptr,
+                        *mEsi = nullptr, *mErrorType = nullptr;
+    uint64_t mRecordId = 0, mVlsdRecordId = 0;
+    bool mHasVlsd = false;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> mPendingRecords, mPendingData;
+    quint64 mEmitted = 0;
+
+    //Raw value for IDs, flags and codes. A virtual channel only exists through its conversion.
+    bool readRaw(const mdf::IChannel *cn, uint64_t sample, const std::vector<uint8_t> &record, uint64_t &value) const
+    {
+        if (cn == nullptr) return false;
+        if (isVirtual(*cn))
+        {
+            double eng = 0.0;
+            if (!GetEngValue(*cn, sample, record, eng) || !std::isfinite(eng) || eng < 0.0) return false;
+            value = static_cast<uint64_t>(std::llround(eng));
+            return true;
+        }
+        return GetChannelValue(*cn, sample, record, value);
+    }
+
+    //Numbers that may be scaled or looked up, like CANedge's DataLength which stores the FD DLC
+    //code and turns it into a byte count through a value to value table
+    bool readNumber(const mdf::IChannel *cn, uint64_t sample, const std::vector<uint8_t> &record, double &value) const
+    {
+        if (cn == nullptr) return false;
+        const auto *cc = cn->ChannelConversion();
+        bool numeric = false;
+        if (cc != nullptr)
+        {
+            switch (cc->Type())
+            {
+            case mdf::ConversionType::Linear:
+            case mdf::ConversionType::Rational:
+            case mdf::ConversionType::ValueToValueInterpolation:
+            case mdf::ConversionType::ValueToValue:
+            case mdf::ConversionType::ValueRangeToValue:
+                numeric = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (numeric || isVirtual(*cn)) return GetEngValue(*cn, sample, record, value) && std::isfinite(value);
+        uint64_t raw = 0;
+        if (!GetChannelValue(*cn, sample, record, raw)) return false;
+        value = static_cast<double>(raw);
+        return true;
+    }
+
+    void emitFrame(uint64_t sample, const std::vector<uint8_t> &record, const std::vector<uint8_t> *vlsd)
+    {
+        static const int kFdLengths[] = { 12, 16, 20, 24, 32, 48, 64 };
+        CANFrame frame;
+        uint64_t value = 0;
+        double number = 0.0;
+
+        uint64_t rawId = 0;
+        const bool haveId = readRaw(mId, sample, record, rawId);
+        if (mKind != ErrorFrame && !haveId) { mSink.dropped++; return; }
+
+        //bus: BusChannel as stored (1 or 0 based, settled once the whole file is read), else the group name
+        bool rawBus = false;
+        if (readNumber(mBus, sample, record, number) && number >= 0.0 && number < 256.0)
+        {
+            frame.bus = static_cast<int>(std::llround(number));
+            rawBus = true;
+        }
+        else frame.bus = qMax(mHints.bus, 0);
+
+        if (readRaw(mDir, sample, record, value)) frame.isReceived = (value == 0);
+        else frame.isReceived = !mHints.tx;
+
+        if (mKind == ErrorFrame)
+        {
+            QCanBusFrame::FrameErrors errors = QCanBusFrame::UnknownError;
+            if (readRaw(mErrorType, sample, record, value))
+            {
+                switch (value)
+                {
+                case 1: case 2: case 3: case 4: errors = QCanBusFrame::ProtocolViolationError; break; //bit, form, stuffing, CRC
+                case 5: errors = QCanBusFrame::MissingAcknowledgmentError; break;
+                default: break;
+                }
+            }
+            frame.setFrameType(QCanBusFrame::ErrorFrame);
+            frame.setError(errors);
+            std::vector<uint8_t> data;
+            if (vlsd) data = *vlsd;
+            if (mData != nullptr && (vlsd || GetChannelValue(*mData, sample, record, data)))
+            {
+                if (readNumber(mLength, sample, record, number) && number >= 0.0 && number < double(data.size()))
+                    data.resize(size_t(number));
+                if (data.size() > 8) data.resize(8);
+                frame.setPayload(QByteArray(reinterpret_cast<const char *>(data.data()), int(data.size())));
+            }
         }
         else
         {
-            const QByteArray& payload = frame.payload();
-            msg.DataBytes(std::vector<uint8_t>(payload.cbegin(), payload.cend()));
-            writer->SaveCanMessage(*can_data_frame, frame_time_ns, msg);
+            //extended: the IDE channel, else the group name, else bit 31 of the ID. An ID that does not
+            //fit in 11 bits is extended whatever the file says, as in every other loader.
+            bool extended = false;
+            if (readRaw(mIde, sample, record, value)) extended = (value != 0);
+            else extended = mHints.extended || (rawId & 0x80000000ULL) != 0;
+            const quint32 id = static_cast<quint32>(rawId & 0x1FFFFFFFULL);
+            if (id > 0x7FF) extended = true;
+            frame.setFrameId(id);
+            frame.setExtendedFrameFormat(extended);
+
+            uint64_t dlc = 0;
+            const bool haveDlc = readRaw(mDlc, sample, record, dlc);
+            bool edl = false, brs = false, esi = false;
+            if (readRaw(mEdl, sample, record, value)) edl = (value != 0);
+            if (readRaw(mBrs, sample, record, value)) brs = (value != 0);
+            if (readRaw(mEsi, sample, record, value)) esi = (value != 0);
+
+            if (mKind == RemoteFrame)
+            {
+                //remote frames carry no data, only the length they ask for in the DLC (classic CAN, so at
+                //most 8). Some writers leave DataLength at 0 for them, so it is only a fallback.
+                int length = 0;
+                if (haveDlc) length = int(qMin<uint64_t>(dlc, 8));
+                else if (readNumber(mLength, sample, record, number) && number >= 0.0) length = int(qMin(number, 8.0));
+                frame.setFrameType(QCanBusFrame::RemoteRequestFrame);
+                frame.setPayload(QByteArray(length, 0));
+            }
+            else
+            {
+                //a group without a DataBytes channel only ever logged empty frames. A VLSD record is the
+                //payload itself (mdflib would look for an invalidation bit inside it).
+                std::vector<uint8_t> data;
+                if (vlsd) data = *vlsd;
+                else if (mData != nullptr && !GetChannelValue(*mData, sample, record, data))
+                {
+                    mSink.dropped++;
+                    return;
+                }
+
+                size_t length = data.size();
+                if (readNumber(mLength, sample, record, number) && number >= 0.0) length = size_t(number);
+                else if (haveDlc) length = (dlc <= 8) ? size_t(dlc) : ((edl || data.size() > 8) ? size_t(kFdLengths[qMin<uint64_t>(dlc, 15) - 9]) : 8);
+                if (length < data.size()) data.resize(length);
+                if (data.size() > 64) data.resize(64);
+
+                frame.setFrameType(QCanBusFrame::DataFrame);
+                frame.setPayload(QByteArray(reinterpret_cast<const char *>(data.data()), int(data.size())));
+                const bool fd = edl || data.size() > 8;
+                frame.setFlexibleDataRateFormat(fd);
+                frame.setBitrateSwitch(fd && brs);
+                frame.setErrorStateIndicator(fd && esi);
+            }
+        }
+
+        //time: the group's own master, or the master of the group this one borrows it from (MDF 4.2
+        //remote master), plus the measurement start. Integer nanoseconds so nothing gets rounded twice.
+        double relative = 0.0;
+        bool haveTime = false;
+        if (mTime != nullptr) haveTime = GetEngValue(*mTime, sample, record, relative);
+        else if (mRemoteTime != nullptr && sample < mRemoteTime->NofSamples()) haveTime = mRemoteTime->GetEngValue(sample, relative);
+        //relative times may legally be negative, but must stay inside what qint64 nanoseconds can hold
+        if (!haveTime || !std::isfinite(relative) || std::fabs(relative) > 9.0e9) relative = 0.0;
+        const qint64 absNs = mSink.startNs + std::llround(relative * 1.0e9);
+        const qint64 us = (absNs >= 0) ? (absNs + 500) / 1000 : -((-absNs + 500) / 1000);
+        frame.setTimeStamp(QCanBusFrame::TimeStamp(0, us));
+
+        mEmitted++;
+        mSink.add(frame, rawBus);
+    }
+};
+
+//measurement start in ns since 1970 UTC
+qint64 mdf4StartNs(const mdf::IHeader *header)
+{
+    if (header == nullptr) return 0;
+    qint64 startNs = static_cast<qint64>(header->StartTime());
+    /* With the "local time" flag set the start is the writer's wall clock rather than UTC
+     * (python-can writes files like this). The file does not say which zone that was, so the best
+     * guess is the zone of the machine reading it. */
+    const auto *stamp = header->StartTimestamp();
+    if (stamp != nullptr && stamp->GetTimeType() == mdf::timetype::kLocalTime)
+    {
+        const qint64 ms = startNs / 1000000;
+        const qint64 sub = startNs % 1000000;
+        const QDateTime wall = QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC);
+        startNs = QDateTime(wall.date(), wall.time(), QTimeZone::LocalTime).toMSecsSinceEpoch() * 1000000LL + sub;
+    }
+    return startNs;
+}
+
+bool loadMDF4Frames(const QString &filename, QVector<CANFrame> *frames)
+{
+    using namespace mdf;
+
+    QFile raw(filename);
+    if (!raw.open(QIODevice::ReadOnly)) return false;
+    Mdf4LinkChecker links(raw);
+    if (!links.check())
+    {
+        qWarning() << "MDF4: block structure of" << filename << "is damaged, not loading it";
+        return false;
+    }
+    const quint64 fileSize = quint64(raw.size());
+    raw.seek(0);
+    const bool unfinalized = raw.read(8) == "UnFinMF ";
+
+    //what kind of bus logging group, if any, a channel group is
+    auto kindOf = [](const IChannelGroup &cg, Mdf4CanGroupReader::Kind &kind) {
+        if (findChannel(cg, "CAN_DataFrame.ID")) { kind = Mdf4CanGroupReader::DataFrame; return true; }
+        if (findChannel(cg, "CAN_RemoteFrame.ID")) { kind = Mdf4CanGroupReader::RemoteFrame; return true; }
+        for (const auto *cn : cg.Channels())
+            if (cn != nullptr && cn->Name().rfind("CAN_ErrorFrame.", 0) == 0) { kind = Mdf4CanGroupReader::ErrorFrame; return true; }
+        return false;
+    };
+    auto findGroup = [](const DataGroupList &groups, quint64 pos, IDataGroup **dataGroup) -> IChannelGroup * {
+        for (auto *dg : groups)
+            if (dg != nullptr)
+                for (auto *cg : dg->ChannelGroups())
+                    if (cg != nullptr && quint64(cg->Index()) == pos) { if (dataGroup) *dataGroup = dg; return cg; }
+        return nullptr;
+    };
+
+    auto file = std::make_shared<std::filebuf>();
+    if (!file->open(mdfNativePath(filename), std::ios::in | std::ios::binary)) return false;
+    auto reader = std::make_unique<MdfReader>(std::static_pointer_cast<std::streambuf>(file));
+    if (!reader->IsOk() || !reader->ReadEverythingButData() || reader->GetFile() == nullptr) return false;
+
+    DataGroupList dataGroups;
+    reader->GetFile()->DataGroups(dataGroups);
+
+    /* Only the data groups that hold CAN frames (and the ones they borrow their time from) get read,
+     * so only their compressed blocks have to be good. Damage elsewhere must not cost any frames. */
+    QSet<quint64> wanted;
+    for (auto *dg : dataGroups)
+    {
+        if (dg == nullptr) continue;
+        for (auto *cg : dg->ChannelGroups())
+        {
+            Mdf4CanGroupReader::Kind kind;
+            if (cg == nullptr || !kindOf(*cg, kind)) continue;
+            wanted.insert(quint64(dg->Index()));
+            IDataGroup *masterDg = nullptr;
+            if (cg->GetMasterChannel() == nullptr && (cg->Flags() & CgFlag::RemoteMaster) != 0
+                && findGroup(dataGroups, readMdf4Link(raw, quint64(cg->Index()), 6), &masterDg) != nullptr)
+                wanted.insert(quint64(masterDg->Index()));
         }
     }
+    QVector<Mdf4LinkChecker::CompressedBlock> toCheck;
+    for (const auto &block : links.compressedBlocks())
+        if (wanted.contains(block.dataGroup)) toCheck.append(block);
+    QSet<quint64> damagedGroups;
+    Mdf4Splice splice;
+    if (!checkCompressedBlocks(raw, toCheck, links.metadataEnd(), damagedGroups, splice)) return false;
 
-    qint64 last_us = frames->isEmpty() ? time0_us : frames->last().timeStamp().microSeconds();
-    uint64_t stop_ns = base_ns + static_cast<uint64_t>(last_us - time0_us) * 1000ULL;
-    writer->StopMeasurement(stop_ns);
-    return writer->FinalizeMeasurement();
+    if (splice.pos != 0)
+    {
+        //same description, data served only up to the damage
+        dataGroups.clear();
+        reader.reset();
+        reader = std::make_unique<MdfReader>(std::static_pointer_cast<std::streambuf>(std::make_shared<Mdf4SplicedBuffer>(file, splice)));
+        if (!reader->IsOk() || !reader->ReadEverythingButData() || reader->GetFile() == nullptr) return false;
+        reader->GetFile()->DataGroups(dataGroups);
+    }
+    const MdfFile *mdfFile = reader->GetFile();
+
+    Mdf4FrameSink sink;
+    sink.frames = frames;
+    sink.startNs = mdf4StartNs(mdfFile->Header());
+
+    /* MDF 4.2 lets a group borrow its time channel from another group (asammdf writes 4.20 files
+     * this way, the time sits in a group of its own in the previous data group). mdflib does not
+     * follow that link, so read those time channels up front. */
+    std::map<const IChannelGroup *, std::unique_ptr<IChannelObserver>> remoteTimes;
+    std::set<const IChannelGroup *> noTime;
+    {
+        std::set<IDataGroup *> masterGroupsToRead;
+        for (auto *dg : dataGroups)
+        {
+            if (dg == nullptr) continue;
+            for (auto *cg : dg->ChannelGroups())
+            {
+                Mdf4CanGroupReader::Kind kind;
+                if (cg == nullptr || !kindOf(*cg, kind) || cg->GetMasterChannel() != nullptr) continue;
+                if ((cg->Flags() & CgFlag::RemoteMaster) == 0) continue;
+                IDataGroup *masterDg = nullptr;
+                IChannelGroup *masterCg = findGroup(dataGroups, readMdf4Link(raw, quint64(cg->Index()), 6), &masterDg);
+                if (masterCg == nullptr) continue;
+                if (damagedGroups.contains(quint64(masterDg->Index())))
+                {
+                    //its times are gone, and frames without them are no use
+                    noTime.insert(cg);
+                    continue;
+                }
+                const IChannel *masterCn = masterCg->GetMasterChannel();
+                //an observer holds every sample, so do not trust a count the file cannot possibly hold
+                if (masterCn == nullptr || masterCg->NofSamples() > fileSize * 64) continue;
+                remoteTimes[cg] = CreateChannelObserver(*masterDg, *masterCg, *masterCn);
+                masterGroupsToRead.insert(masterDg);
+            }
+        }
+        for (IDataGroup *masterDg : masterGroupsToRead)
+            if (!reader->ReadData(*masterDg))
+                qWarning() << "MDF4: could not read the time channel data of" << filename;
+    }
+
+    quint64 claimed = 0;
+    for (auto *dg : dataGroups)
+        if (dg != nullptr)
+            for (auto *cg : dg->ChannelGroups())
+            {
+                Mdf4CanGroupReader::Kind kind;
+                if (cg != nullptr && kindOf(*cg, kind)) claimed += cg->NofSamples();
+            }
+    //the count comes from the file and may be nonsense, so it only ever sizes a hint
+    frames->reserve(qsizetype(qMin<quint64>(claimed, fileSize / 4 + 1024)));
+
+    for (auto *dg : dataGroups)
+    {
+        if (dg == nullptr) continue;
+        if (damagedGroups.contains(quint64(dg->Index())))
+        {
+            bool holdsFrames = false;
+            for (auto *cg : dg->ChannelGroups())
+            {
+                Mdf4CanGroupReader::Kind kind;
+                if (cg != nullptr && kindOf(*cg, kind)) holdsFrames = true;
+            }
+            if (holdsFrames) qWarning() << "MDF4: a compressed block in" << filename << "is damaged, skipping the frames stored with it";
+            continue;
+        }
+        std::vector<std::unique_ptr<Mdf4CanGroupReader>> readers;
+        for (auto *cg : dg->ChannelGroups())
+        {
+            Mdf4CanGroupReader::Kind kind;
+            if (cg == nullptr || !kindOf(*cg, kind)) continue;
+            if (noTime.count(cg))
+            {
+                qWarning() << "MDF4: the time channel of" << QString::fromStdString(cg->Name()) << "is damaged, skipping its frames";
+                continue;
+            }
+            /* mdflib takes a VLSD record id of 0 to mean the payload sits in a signal data block, but 0
+             * is a valid record id for the channel group holding the payloads. Look for that group. */
+            qint64 vlsdGroup = -1;
+            const std::string prefix = (kind == Mdf4CanGroupReader::DataFrame) ? "CAN_DataFrame." : (kind == Mdf4CanGroupReader::RemoteFrame) ? "CAN_RemoteFrame." : "CAN_ErrorFrame.";
+            if (const IChannel *data = findChannel(*cg, prefix + "DataBytes");
+                data != nullptr && data->Type() == ChannelType::VariableLength && data->VlsdRecordId() == 0)
+                if (const IChannelGroup *payloads = findGroup(dataGroups, readMdf4Link(raw, quint64(data->Index()), 5), nullptr);
+                    payloads != nullptr && (payloads->Flags() & CgFlag::VlsdChannel) != 0)
+                    vlsdGroup = qint64(payloads->RecordId());
+            const auto remote = remoteTimes.find(cg);
+            readers.push_back(std::make_unique<Mdf4CanGroupReader>(*dg, *cg, kind,
+                remote != remoteTimes.end() ? remote->second.get() : nullptr, sink, vlsdGroup));
+        }
+        if (readers.empty()) continue;
+
+        /* An unfinalized file (a logger still had it open) says how many records it holds only once
+         * mdflib has counted them, and mdflib only counts a single data block. */
+        if (unfinalized && links.listedGroups().contains(quint64(dg->Index())))
+            qWarning() << "MDF4:" << filename << "was never finalized and spreads its data over several blocks, some frames may be missing";
+
+        if (!reader->ReadData(*dg)) qWarning() << "MDF4: part of" << filename << "could not be read, the log may be damaged";
+
+        for (auto &groupReader : readers)
+        {
+            const quint64 incomplete = groupReader->finish();
+            const quint64 total = groupReader->group().NofSamples();
+            if (incomplete > 0 || groupReader->emitted() < total)
+                qWarning() << "MDF4:" << QString::fromStdString(groupReader->group().Name()) << "-"
+                           << groupReader->emitted() << "of" << total << "frames could be read, the log may be truncated";
+        }
+        readers.clear();
+        dg->ClearData();
+    }
+    if (sink.dropped > 0) qWarning() << "MDF4:" << sink.dropped << "unreadable records skipped in" << filename;
+
+    /* BusChannel is 1 based in the ASAM layout (CANedge, PEAK, SavvyCAN itself), but python-can and
+     * friends write their 0 based channel numbers. A 0 anywhere means the file counts from 0. */
+    if (!sink.sawBusZero)
+        for (qsizetype index : sink.busFromChannel) (*frames)[index].bus -= 1;
+
+    //every group is read on its own, so put the frames back into time order
+    if (!std::is_sorted(frames->cbegin(), frames->cend()))
+        std::stable_sort(frames->begin(), frames->end());
+    return true;
+}
+
+} //anonymous namespace
+
+/* Writes an ASAM MDF4 bus logging file (CAN_DataFrame / CAN_RemoteFrame / CAN_ErrorFrame groups).
+ * The file is built next to the target and only replaces it once it is complete, so a failed save
+ * never costs the user the file that was there before. */
+bool FrameFileIO::saveMDF4File(QString filename, const QVector<CANFrame>* frames)
+{
+    using namespace mdf;
+    installMdfLogSink();
+
+    /* The caller usually hands us the live capture buffer and the processEvents() calls below let
+     * the capture carry on, which may trim that buffer while we walk it. A shallow copy pins the
+     * frames we started with. Writing in time order also gives readers a monotonic time channel. */
+    const QVector<CANFrame> snapshot = *frames;
+    std::vector<qsizetype> order(size_t(snapshot.size()));
+    std::iota(order.begin(), order.end(), qsizetype(0));
+    std::stable_sort(order.begin(), order.end(), [&snapshot](qsizetype a, qsizetype b) {
+        return frameTimeUs(snapshot.at(a)) < frameTimeUs(snapshot.at(b));
+    });
+
+    //MLSD storage reserves the same number of bytes in every record, so size it to the largest payload
+    int maxPayload = 8;
+    for (const auto &frame : snapshot) maxPayload = qMax(maxPayload, int(frame.payload().size()));
+    maxPayload = qMin(maxPayload, 64);
+
+    const QFileInfo target(filename);
+    //short, so a target name near the 255 character limit still leaves room for it
+    const QString tempName = target.absolutePath() + QLatin1String("/.svc")
+                           + QString::number(QRandomGenerator::global()->generate64(), 36) + QLatin1String(".tmp");
+    const std::filesystem::path tempPath = mdfNativePath(tempName);
+    bool ok = false;
+    quint64 skipped = 0;
+
+    try
+    {
+        auto buffer = std::make_shared<std::filebuf>();
+        if (!buffer->open(tempPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc))
+        {
+            qWarning() << "MDF4 save could not create a file in" << target.absolutePath();
+            return false;
+        }
+        auto guard = std::make_shared<Mdf4WriteGuard>(buffer);
+
+        auto writer = MdfFactory::CreateMdfWriter(MdfWriterType::MdfConverter);
+        //the stream version of Init() always starts a new file, the filename one appends to an existing file
+        if (writer && writer->Init(std::static_pointer_cast<std::streambuf>(guard)))
+        {
+            auto *header = writer->Header();
+            auto *history = header->CreateFileHistory();
+            history->Time(static_cast<uint64_t>(QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()) * 1000000ULL);
+            history->Description("CAN bus log converted by SavvyCAN");
+            history->ToolName("SavvyCAN");
+            history->ToolVersion("2.0");
+            history->UserName("");
+
+            writer->BusType(MdfBusType::CAN);
+            writer->StorageType(MdfStorageType::MlsdStorage);
+            writer->MaxLength(static_cast<size_t>(maxPayload));
+            //all groups, so remote and error frames have somewhere to go and python-can 4.2 reads the file
+            writer->MandatoryMembersOnly(false);
+            writer->CreateBusLogConfiguration();
+            writer->PreTrigTime(0.0);
+            //compressed is a fraction of the size, and keeps asammdf before 8.7 from dropping records
+            //(apart from files of only a few frames, which mdflib leaves uncompressed)
+            writer->CompressData(true);
+
+            auto *lastDg = header->LastDataGroup();
+            const IChannelGroup *dataGroup = lastDg ? lastDg->GetChannelGroup("CAN_DataFrame") : nullptr;
+            const IChannelGroup *remoteGroup = lastDg ? lastDg->GetChannelGroup("CAN_RemoteFrame") : nullptr;
+            const IChannelGroup *errorGroup = lastDg ? lastDg->GetChannelGroup("CAN_ErrorFrame") : nullptr;
+
+            bool microsecondMaster = false;
+            if (dataGroup != nullptr && remoteGroup != nullptr && errorGroup != nullptr)
+            {
+                for (const IChannelGroup *cg : { dataGroup, remoteGroup, errorGroup })
+                {
+                    /* mdflib labels the IDE flag "Standard"/"Extended" with a value to text table. asammdf
+                     * then reads the label instead of the flag and loses every 29 bit message when it
+                     * decodes the log with a DBC, so store the plain flag. */
+                    for (const char *ide : { "CAN_DataFrame.IDE", "CAN_RemoteFrame.IDE", "CAN_ErrorFrame.IDE" })
+                        if (auto *cn = findChannel(*cg, ide))
+                            if (auto *cc = cn->ChannelConversion()) cc->Type(ConversionType::NoConversion);
+                    if (auto *master = cg->GetMasterChannel())
+                    {
+                        master->Unit("s");  //the values are seconds after conversion
+                        microsecondMaster = (master->DataType() == ChannelDataType::UnsignedIntegerLe);
+                    }
+                }
+            }
+
+            if (dataGroup != nullptr && remoteGroup != nullptr && errorGroup != nullptr && writer->InitMeasurement())
+            {
+                /* Logs that carry real dates keep them. Anything else (relative times, typically starting
+                 * at 0) is anchored at the current time, since an MF4 file has to say when it started.
+                 * Devices can be set to stamp frames either way, so a few relative frames in a dated log
+                 * are put at its start rather than moving the whole log decades ahead. */
+                constexpr qint64 kEpochUs = 946684800000000LL;   //2000-01-01
+                const qint64 minUs = order.empty() ? 0 : frameTimeUs(snapshot.at(order.front()));
+                const qint64 maxUs = order.empty() ? 0 : frameTimeUs(snapshot.at(order.back()));
+                const bool epoch = maxUs > kEpochUs;
+                qint64 time0Us = qMin<qint64>(0, minUs);
+                if (epoch)
+                    for (qsizetype index : order)
+                        if (frameTimeUs(snapshot.at(index)) > kEpochUs) { time0Us = frameTimeUs(snapshot.at(index)); break; }
+                const uint64_t baseNs = epoch ? uint64_t(time0Us) * 1000ULL
+                                              : uint64_t(QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()) * 1000000ULL;
+                quint64 pinned = 0;
+                /* mdflib stores this time channel as whole microseconds and truncates on the way in, so
+                 * frames exactly on a microsecond would sometimes land one early. Aim at the middle. */
+                const uint64_t biasNs = microsecondMaster ? 500 : 0;
+
+                writer->StartMeasurement(baseNs);
+
+                int pump = 0;
+                for (qsizetype index : order)
+                {
+                    const CANFrame &frame = snapshot.at(index);
+                    if (++pump > 500) { qApp->processEvents(); pump = 0; }
+
+                    //BusChannel is one byte and 0 is not a valid bus in the ASAM layout
+                    if (frame.bus < 0 || frame.bus > 254) { skipped++; continue; }
+
+                    qint64 relativeUs = frameTimeUs(frame) - time0Us;
+                    if (relativeUs < 0) { relativeUs = 0; pinned++; }
+                    const uint64_t timeNs = baseNs + uint64_t(relativeUs) * 1000ULL + biasNs;
+
+                    CanMessage msg;
+                    msg.BusChannel(static_cast<uint8_t>(frame.bus + 1));
+                    msg.Dir(!frame.isReceived);  //ASAM: 0 = Rx, 1 = Tx
+
+                    if (frame.frameType() == QCanBusFrame::ErrorFrame)
+                    {
+                        const QCanBusFrame::FrameErrors errors = frame.error();
+                        msg.ErrorType((errors & QCanBusFrame::MissingAcknowledgmentError) ? CanErrorType::ACK_ERROR : CanErrorType::UNKNOWN_ERROR);
+                        writer->SaveCanMessage(*errorGroup, timeNs, msg);
+                        continue;
+                    }
+
+                    //MessageId() keeps the IDE flag in bit 31 and ExtendedId() sets or clears it
+                    msg.MessageId(frame.frameId());
+                    msg.ExtendedId(frame.hasExtendedFrameFormat());
+
+                    if (frame.frameType() == QCanBusFrame::RemoteRequestFrame)
+                    {
+                        //DataBytes() sets DLC and DataLength, a remote frame only asks for that many bytes
+                        msg.Rtr(true);
+                        msg.DataBytes(std::vector<uint8_t>(size_t(qMin<qsizetype>(frame.payload().size(), 8)), 0x00));
+                        writer->SaveCanMessage(*remoteGroup, timeNs, msg);
+                    }
+                    else
+                    {
+                        const QByteArray payload = frame.payload().left(64);
+                        const bool fd = frame.hasFlexibleDataRateFormat() || payload.size() > 8;
+                        msg.DataBytes(std::vector<uint8_t>(payload.cbegin(), payload.cend()));
+                        msg.Edl(fd);
+                        msg.Brs(fd && frame.hasBitrateSwitch());
+                        msg.Esi(fd && frame.hasErrorStateIndicator());
+                        writer->SaveCanMessage(*dataGroup, timeNs, msg);
+                    }
+                }
+
+                writer->StopMeasurement(baseNs + uint64_t(qMax<qint64>(0, maxUs - time0Us)) * 1000ULL + biasNs);
+                ok = writer->FinalizeMeasurement();
+                if (pinned > 0) qWarning() << "MDF4 save put" << pinned << "frames with relative timestamps at the start of the dated log";
+            }
+        }
+        writer.reset();
+        if (guard->failed())
+        {
+            qWarning() << "MDF4 save could not write" << filename << "(disk full?)";
+            ok = false;
+        }
+        //the writer was given a stream rather than a file name, so closing the file is up to us
+        if (buffer->close() == nullptr) ok = false;
+    }
+    catch (const std::exception &e)
+    {
+        qWarning() << "MDF4 save failed:" << e.what();
+        ok = false;
+    }
+
+    std::error_code error;
+    if (ok)
+    {
+        //replaces the target in one step, an existing file is only gone once the new one is in place
+        std::filesystem::rename(tempPath, mdfNativePath(filename), error);
+        if (error)
+        {
+            qWarning() << "MDF4 save could not replace" << filename << ":" << QString::fromStdString(error.message());
+            ok = false;
+        }
+    }
+    if (!ok) std::filesystem::remove(tempPath, error);
+    if (ok && skipped > 0) qWarning() << "MDF4 save skipped" << skipped << "frames on a bus number outside 0-254";
+    return ok;
 }
 
 bool FrameFileIO::loadMDF4File(QString filename, QVector<CANFrame>* frames)
 {
-    using namespace mdf;
+    if (!isMDF4File(filename)) return false;
+    installMdfLogSink();
 
-    MdfReader reader(filename.toStdString());
-    reader.ReadEverythingButData();
-
-    const auto* mdf_file = reader.GetFile();
-    if (!mdf_file) return false;
-
-    // Get measurement start time (ns since Unix epoch) from the HD block.
-    // Per-sample timestamps in the channel are relative seconds; add start_s to get epoch time.
-    double start_s = 0.0;
-    if (const auto* hdr = mdf_file->Header(); hdr != nullptr)
-        start_s = static_cast<double>(hdr->StartTime()) * 1.0e-9;
-
-    DataGroupList dg_list;
-    mdf_file->DataGroups(dg_list);
-
-    for (auto* dg : dg_list)
+    //build the frames on the side so a failed or partial parse never leaves half a file in the caller's list
+    QVector<CANFrame> loaded;
+    try
     {
-        // Group per-channel observers by channel group so we can correlate samples.
-        struct CgBundle {
-            bool is_remote = false;
-            bool ide_from_name = false;  // CG name has _IDE suffix → all frames are 29-bit
-            int  bus_from_name = 0;      // 0-based bus from CG name (CAN1_* → 0)
-            bool rx_from_name  = true;   // true=Rx, false=Tx, from CG name (_Rx/_Tx)
-            std::unique_ptr<IChannelObserver> obs_time;
-            std::unique_ptr<IChannelObserver> obs_id;
-            std::unique_ptr<IChannelObserver> obs_ide;
-            std::unique_ptr<IChannelObserver> obs_bus;
-            std::unique_ptr<IChannelObserver> obs_dir;
-            std::unique_ptr<IChannelObserver> obs_data;
-            std::unique_ptr<IChannelObserver> obs_dlc;
-            std::unique_ptr<IChannelObserver> obs_datalen;
-        };
-        std::vector<CgBundle> bundles;
-
-        for (auto* cg : dg->ChannelGroups())
-        {
-            // Detect frame type by the channel named CAN_DataFrame.ID or CAN_RemoteFrame.ID.
-            // GetChannel() does substring matching, so ".ID" would also work, but using the
-            // full channel name avoids accidentally matching non-CAN channel groups.
-            auto* cn_id = cg->GetChannel("CAN_DataFrame.ID");
-            bool is_remote = false;
-            if (!cn_id) {
-                cn_id = cg->GetChannel("CAN_RemoteFrame.ID");
-                is_remote = true;
-            }
-            if (!cn_id) continue;  // not a CAN bus channel group
-
-            // Use partial name matching (mdflib IChannelGroup::GetChannel does substring search).
-            auto* cn_time    = cg->GetMasterChannel();
-            auto* cn_ide     = cg->GetChannel(".IDE");
-            auto* cn_bus     = cg->GetChannel(".BusChannel");
-            auto* cn_dir     = cg->GetChannel(".Dir");
-            auto* cn_data    = is_remote ? nullptr : cg->GetChannel(".DataBytes");
-            auto* cn_dlc     = cg->GetChannel(".DLC");
-            auto* cn_datalen = cg->GetChannel(".DataLength");
-
-            CgBundle b;
-            b.is_remote = is_remote;
-            {
-                const std::string cg_name = cg->Name();
-                // _IDE suffix → all frames in this CG are 29-bit extended.
-                b.ide_from_name = (cg_name.find("_IDE") != std::string::npos);
-                // _Tx suffix → transmitted; otherwise assume received.
-                // Many bus-logging tools create separate CGs per direction.
-                b.rx_from_name = (cg_name.find("_Tx") == std::string::npos);
-                // Extract 1-based bus number from CG name: CAN1_* → bus 0, CAN9_* → bus 8.
-                auto can_pos = cg_name.find("CAN");
-                if (can_pos != std::string::npos) {
-                    size_t num_start = can_pos + 3;
-                    size_t num_end   = num_start;
-                    while (num_end < cg_name.size() && std::isdigit(cg_name[num_end]))
-                        ++num_end;
-                    if (num_end > num_start && num_end - num_start <= 3) {
-                        int v = std::stoi(cg_name.substr(num_start, num_end - num_start));
-                        if (v >= 1)
-                            b.bus_from_name = v - 1;
-                    }
-                }
-            }
-            if (cn_time) b.obs_time = CreateChannelObserver(*dg, *cg, *cn_time);
-            b.obs_id               = CreateChannelObserver(*dg, *cg, *cn_id);
-            if (!b.obs_id) continue;  // unsupported .ID data type - skip this channel group
-            // Only subscribe to IDE/BusChannel/Dir when they are NOT VirtualData.
-            // VirtualData channels (Type=6) have no per-sample storage; GetChannelValue
-            // returns the sample index, not the actual signal value.
-            if (cn_ide && cn_ide->Type() != ChannelType::VirtualData)
-                b.obs_ide = CreateChannelObserver(*dg, *cg, *cn_ide);
-            if (cn_bus && cn_bus->Type() != ChannelType::VirtualData)
-                b.obs_bus = CreateChannelObserver(*dg, *cg, *cn_bus);
-            if (cn_dir && cn_dir->Type() != ChannelType::VirtualData)
-                b.obs_dir = CreateChannelObserver(*dg, *cg, *cn_dir);
-            if (cn_data)    b.obs_data    = CreateChannelObserver(*dg, *cg, *cn_data);
-            if (cn_dlc)     b.obs_dlc     = CreateChannelObserver(*dg, *cg, *cn_dlc);
-            if (cn_datalen) b.obs_datalen = CreateChannelObserver(*dg, *cg, *cn_datalen);
-            bundles.push_back(std::move(b));
-        }
-
-        if (bundles.empty()) continue;
-
-        reader.ReadData(*dg);
-
-        for (auto& b : bundles)
-        {
-            const uint64_t nof = b.obs_id->NofSamples();
-            for (uint64_t s = 0; s < nof; ++s)
-            {
-                uint32_t raw_id = 0;
-                if (!b.obs_id->GetChannelValue(s, raw_id)) continue;
-
-                CANFrame frame;
-
-                // Determine whether this is an extended (29-bit) or standard (11-bit) frame.
-                // Priority:
-                //  1. CG name ends in _IDE  → all frames in this CG are extended (29-bit)
-                //  2. IDE channel (per-sample) → used when CG does not follow _IDE naming
-                //  3. Bit 31 of raw ID        → last resort
-                bool extended;
-                if (b.ide_from_name) {
-                    extended = true;
-                } else if (b.obs_ide) {
-                    uint8_t ide = 0;
-                    b.obs_ide->GetChannelValue(s, ide);
-                    extended = (ide != 0);
-                } else {
-                    extended = (raw_id & 0x80000000U) != 0;
-                }
-                frame.setFrameId(raw_id & 0x1FFFFFFFU);
-                frame.setExtendedFrameFormat(extended);
-
-                // Bus channel: prefer FixedLength observer; fall back to CG-name-parsed value.
-                // (BusChannel is VirtualData in many bus-logging tools, returning sample index.)
-                if (b.obs_bus) {
-                    uint8_t bus_ch = 0;
-                    b.obs_bus->GetChannelValue(s, bus_ch);
-                    frame.bus = (bus_ch > 0) ? static_cast<int>(bus_ch) - 1 : 0;
-                } else {
-                    frame.bus = b.bus_from_name;
-                }
-
-                // Direction: prefer FixedLength observer; fall back to CG name (_Rx/_Tx).
-                // Dir is VirtualData in many bus-logging tools (returns sample index).
-                if (b.obs_dir) {
-                    uint8_t dir = 0;
-                    b.obs_dir->GetChannelValue(s, dir);
-                    frame.isReceived = (dir == 0);
-                } else {
-                    frame.isReceived = b.rx_from_name;
-                }
-
-                if (b.is_remote || !b.obs_data)
-                {
-                    frame.setFrameType(QCanBusFrame::RemoteRequestFrame);
-                    uint8_t dlc = 0;
-                    if (b.obs_dlc) b.obs_dlc->GetChannelValue(s, dlc);
-                    frame.setPayload(QByteArray(static_cast<int>(dlc), 0));
-                }
-                else
-                {
-                    frame.setFrameType(QCanBusFrame::DataFrame);
-                    std::vector<uint8_t> data;
-                    b.obs_data->GetChannelValue(s, data);
-                    if (b.obs_datalen) {
-                        uint8_t actual_len = 0;
-                        b.obs_datalen->GetChannelValue(s, actual_len);
-                        if (actual_len < data.size())
-                            data.resize(actual_len);
-                    }
-                    frame.setPayload(QByteArray(
-                        reinterpret_cast<const char*>(data.data()),
-                        static_cast<int>(data.size())));
-                }
-
-                // Timestamp: SavvyCAN's convention is TimeStamp(0, total_microseconds).
-                // It uses microSeconds() as the full monotonic counter and ignores seconds().
-                // We add the HD block start time (epoch) + relative sample time,
-                // and round to avoid floating-point truncation going negative.
-                if (b.obs_time) {
-                    double rel_s = 0.0;
-                    b.obs_time->GetEngValue(s, rel_s);
-                    qint64 epoch_us = static_cast<qint64>(std::round((start_s + rel_s) * 1.0e6));
-                    frame.setTimeStamp(QCanBusFrame::TimeStamp(0, epoch_us));
-                }
-
-                frames->append(frame);
-            }
-
-            // Detach all observers for this channel group.
-            if (b.obs_time)    b.obs_time->DetachObserver();
-            b.obs_id->DetachObserver();
-            if (b.obs_ide)     b.obs_ide->DetachObserver();
-            if (b.obs_bus)     b.obs_bus->DetachObserver();
-            if (b.obs_dir)     b.obs_dir->DetachObserver();
-            if (b.obs_data)    b.obs_data->DetachObserver();
-            if (b.obs_dlc)     b.obs_dlc->DetachObserver();
-            if (b.obs_datalen) b.obs_datalen->DetachObserver();
-        }
+        if (!loadMDF4Frames(filename, &loaded)) return false;
     }
-
-    reader.Close();
-    return !frames->isEmpty();
+    catch (const std::exception &e)
+    {
+        qWarning() << "MDF4 load failed:" << e.what();
+        return false;
+    }
+    if (loaded.isEmpty()) return false;
+    frames->append(loaded);
+    return true;
 }
 
 #else

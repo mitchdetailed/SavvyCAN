@@ -268,21 +268,9 @@ RESOURCES += \
     icons.qrc \
     images.qrc
 
-#ASAM MDF4 (.mf4) support needs the mdflib submodule to be checked out and built
-#in third_party/mdflib. Once it is there run qmake with CONFIG+=mdf4 to turn the
-#format on. Without it SavvyCAN simply does not offer .mf4 in the file dialogs.
-mdf4 {
-   DEFINES += MDF4_SUPPORT
-   INCLUDEPATH += $$PWD/third_party/mdflib/include
-   win32-g++ {
-      LIBS += -L$$PWD/third_party/mdflib/build/mdflib -lmdf
-      LIBS += -L"C:/Program Files/mingw64/x86_64-w64-mingw32/lib" -lz
-      LIBS += -L"C:/Program Files/mingw64/opt/lib" -lexpat
-   }
-   !win32-g++ {
-      LIBS += -L$$PWD/third_party/mdflib/build/mdflib -lmdf -lz -lexpat
-   }
-}
+#ASAM MDF4 (.mf4) support, see mdf4.pri for how to turn it on. A missing include is only a
+#warning to qmake, which would quietly build without MF4, so make it an error instead.
+!include(mdf4.pri): error("mdf4.pri is missing - it has to be committed alongside SavvyCAN.pro")
 
 #libusb is needed by the GSUSB (Candlelight) connection. On windows we use the
 #copy that ships in third_party, everywhere else we pick up the system one.
@@ -342,6 +330,10 @@ unix {
    shortcutfiles.files=SavvyCAN.desktop
    shortcutfiles.path = $$PREFIX/share/applications
    INSTALLS += shortcutfiles
+   #license texts for SavvyCAN and the third party code built into it (mdflib when MF4 support is on)
+   noticefiles.files = LICENSE THIRD_PARTY_NOTICES.txt
+   noticefiles.path = $$PREFIX/share/doc/savvycan
+   INSTALLS += noticefiles
    DISTFILES += SavvyCAN.desktop
 }
 

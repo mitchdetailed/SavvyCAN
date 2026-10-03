@@ -12,30 +12,40 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
+      # submodules: the ASAM MDF4 (.mf4) support needs third_party/mdflib
       - name: Clone
         uses: actions/checkout@v7
+        with:
+          submodules: true
 
+      # zlib1g-dev and libexpat1-dev are what mdflib links against
       - name: Prepare Environment
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-render-util0 libxcb-xinerama0 libxcb-randr0 libxkbcommon-x11-0 \
-            libusb-1.0-0-dev
+            libusb-1.0-0-dev zlib1g-dev libexpat1-dev
 
       - name: Prepare Qt Libraries
         uses: jurplel/install-qt-action@v4
         with:
           modules: qtserialbus qtserialport
 
+      # Builds third_party/mdflib/build/mdflib/libmdf.a, which mdf4.pri links into the app and the
+      # tests. CONFIG+=mdf4 below forces MF4 on, so a broken mdflib build fails this job loudly
+      # instead of the MDF4 tests quietly skipping themselves.
+      - name: Build mdflib
+        run: bash tools/build_mdflib.sh
+
       - name: Build application
         run: |
-          qmake CONFIG+=release SavvyCAN.pro
+          qmake CONFIG+=release CONFIG+=mdf4 SavvyCAN.pro
           make -j$(nproc)
 
       - name: Build tests
         working-directory: test
         run: |
-          qmake CONFIG+=release test.pro
+          qmake CONFIG+=release CONFIG+=mdf4 test.pro
           make -j$(nproc)
 
       # The tests never open a window but Qt still wants a platform plugin, so run them offscreen.

@@ -1,0 +1,166 @@
+SavvyCAN - Third Party Notices
+==============================
+
+SavvyCAN itself is released under the MIT license, see LICENSE. It uses the
+third party components listed below. Their license texts or notices follow.
+
+How each component ends up in a build
+-------------------------------------
+
+  Component   License        How it is used
+  ---------   -------        --------------
+  mdflib      MIT            Statically linked into SavvyCAN.exe / SavvyCAN,
+                             ONLY when ASAM MDF4 (.mf4) support is built
+  Expat       MIT            Statically linked into SavvyCAN.exe, ONLY when
+                             ASAM MDF4 (.mf4) support is built (Windows)
+  zlib        Zlib           Statically linked into SavvyCAN.exe, ONLY when
+                             ASAM MDF4 (.mf4) support is built (Windows)
+  libusb      LGPL-2.1       Dynamically linked, shipped as libusb-1.0.dll
+                             on Windows
+  Qt          LGPL-3.0       Dynamically linked, shipped as the Qt6*.dll
+                             files and plugins on Windows
+
+MDF4 support is optional (see "Optional: ASAM MDF4 (.mf4) support" in
+README.md). A build made without it contains no mdflib, Expat or zlib code.
+
+On Windows the MinGW-Builds toolchain provides the static Expat (2.5.0) and
+zlib (1.2.13) libraries, so MDF4 support adds no extra DLLs. On Linux and
+macOS SavvyCAN links against the system's own zlib and Expat instead, usually
+as shared libraries.
+
+
+==============================================================================
+mdflib
+==============================================================================
+
+ASAM MDF 3/4 read/write library, used for loading and saving .mf4 log files.
+https://github.com/ihedvall/mdflib - bundled as the third_party/mdflib git
+submodule at commit 5ee5645, a modified version of the upstream library (it
+changes the CAN bus logging layout written by mdflib).
+
+MIT License
+
+Copyright (c) 2022 Ingemar Hedvall
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+==============================================================================
+Expat
+==============================================================================
+
+XML parser, used by mdflib to read the XML metadata stored in MDF4 files.
+https://libexpat.github.io/
+
+Copyright (c) 1998, 1999, 2000 Thai Open Source Software Center Ltd
+                               and Clark Cooper
+Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006 Expat maintainers.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+==============================================================================
+zlib
+==============================================================================
+
+Compression library, used by mdflib for compressed MDF4 data blocks.
+https://zlib.net/
+
+ (C) 1995-2013 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+
+
+==============================================================================
+libusb
+==============================================================================
+
+USB access library, used by the direct-USB connection types (GVRET,
+CANalyst-II, gs_usb / Candlelight).
+https://libusb.info/  -  source: https://github.com/libusb/libusb
+
+libusb is licensed under the GNU Lesser General Public License, version 2.1
+(LGPL-2.1-or-later). SavvyCAN links to it dynamically: on Windows it ships
+as the unmodified libusb-1.0.dll next to SavvyCAN.exe (taken from the
+official Windows binaries in third_party/libusb), and you may replace that
+DLL with your own build. On Linux and macOS the system libusb is used. The
+full license text is available at
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+
+==============================================================================
+Qt
+==============================================================================
+
+Application framework (Qt Core, Gui, Widgets, Network, Qml, SerialBus,
+SerialPort, Help, PrintSupport, OpenGL and Concurrent). https://www.qt.io/
+
+Copyright (C) The Qt Company Ltd. and other contributors.
+
+SavvyCAN uses the open source edition of Qt under the GNU Lesser General
+Public License, version 3 (LGPL-3.0). Qt is linked dynamically and shipped
+unmodified as the Qt6*.dll files and plugin folders next to SavvyCAN.exe
+(or inside the app bundle / AppImage on macOS and Linux), so it can be
+replaced with another compatible Qt build. The Qt
+source code is available from https://download.qt.io/ and the full license
+text at https://www.gnu.org/licenses/lgpl-3.0.html
+
+
+==============================================================================
+MinGW-w64 runtime (Windows builds)
+==============================================================================
+
+The Windows build also ships the GCC/MinGW-w64 runtime DLLs it was compiled
+against: libgcc_s_seh-1.dll and libstdc++-6.dll (GPL-3.0 with the GCC Runtime
+Library Exception) and libwinpthread-1.dll (MIT-style license from the
+mingw-w64 project). https://www.mingw-w64.org/

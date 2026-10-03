@@ -1,0 +1,22 @@
+# Expected frames in no_ide_channel.mf4
+# Produced by independent readers (not mdflib): asammdf 8.2.9 reading each CAN_* channel with conversions
+#   applied, cross-checked against python-can 4.6.1 MF4Reader.
+# HD block: abs_time_ns=1700000000000000000 tz_offset_min=0 dst_offset_min=0 time_flags=2 (TIME_OFFSET_VALID)
+# Start time as asammdf reports it: 2023-11-14T22:13:20+00:00
+# Built with asammdf. There is no CAN_DataFrame.IDE channel, so ext is '?' (python-can's MF4Reader
+#   defaults every such frame to extended). SavvyCAN's rule: ID > 0x7FF -> extended, else standard,
+#   i.e. 0x123 std, 0x18FEF100 ext, 0x7FF std, 0x800 ext. No EDL/BRS/ESI channels, all Rx.
+# Bus numbering: BusChannel is 1-based (1, 2) -> SavvyCAN bus 0, 1.
+# Columns:
+#   abs_us_utc  absolute time, microseconds since the Unix epoch (UTC), as the reader computes it
+#   rel_us      microseconds after the HD start time
+#   bus         the raw BusChannel value stored in the file (= python-can 'channel'), see the note above
+#               for how SavvyCAN numbers it
+#   id          hex; ext 0/1 ('?' = the file does not say); type D=data R=remote E=error;
+#               fd (EDL) / brs / esi 0/1; dir Rx/Tx
+#   len         payload bytes (remote frames: requested DLC length, payload zero filled as SavvyCAN does)
+abs_us_utc,rel_us,bus,id,ext,type,fd,brs,esi,dir,len,payload
+1700000000100000,100000,1,123,?,D,0,0,0,Rx,1,01
+1700000000200000,200000,1,18FEF100,?,D,0,0,0,Rx,8,FFEEDDCCBBAA9988
+1700000000300000,300000,2,7FF,?,D,0,0,0,Rx,2,0A0B
+1700000000400000,400000,2,800,?,D,0,0,0,Rx,3,0C0D0E

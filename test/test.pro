@@ -51,6 +51,13 @@ HEADERS += \
     ../connections/ixxatvci.h \
     ../connections/kvasercanlib.h
 
+# MDF4 load/save is only built in when mdflib is, the MDF4 tests skip themselves otherwise
+!include(../mdf4.pri): error("../mdf4.pri is missing - it has to be committed alongside test.pro")
+
+# Synthetic .mf4 files for the MDF4 tests (regenerate with data/mdf4/make_fixtures.py). Always
+# compiled in - they are a few KB and simply go unused when MDF4 is off.
+RESOURCES += data/mdf4/mdf4_fixtures.qrc
+
 # CANalyst-II talks to libusb directly, so the tests need it too even though they never open a device
 win32-g++ {
    INCLUDEPATH += $$PWD/../third_party/libusb/include

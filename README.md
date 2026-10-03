@@ -33,11 +33,15 @@ of this program. It can load and save in several formats:
 10. CANDump / Kayak (Read only)
 11. PCAN Viewer (Read Only)
 12. Wireshark socketcan PCAP file (Read only)
+13. ASAM MDF4 (.mf4) - load and save (optional, see below)
 
 ## Dependencies
 
 Now this code does not depend on anything other than what is in the source tree or available
-from the Qt installer.
+from the Qt installer. The one exception is the optional ASAM MDF4 (.mf4) support, which needs
+the mdflib git submodule in third_party/mdflib to be checked out and built first
+(see [Optional: ASAM MDF4 (.mf4) support](#optional-asam-mdf4-mf4-support)). Without it
+everything else builds and works as usual.
 
 Uses QCustomPlot available at:
 
@@ -84,6 +88,51 @@ qmake CONFIG+=debug
 make
 ```
 
+## Optional: ASAM MDF4 (.mf4) support
+
+Loading and saving ASAM MDF4 logs uses [mdflib](https://github.com/ihedvall/mdflib), which lives
+in the third_party/mdflib git submodule. Nothing else needs it - if it is not built SavvyCAN
+compiles as usual and just leaves .mf4 out of the file dialogs. MF4 files keep CAN FD frames
+(with their BRS/ESI flags), remote frames and the bus each frame came from. Error frames are
+saved as error frames with their time, bus and direction; of the error details only a missing
+ACK is kept.
+
+The submodule points at commit 5ee5645, a modified version of mdflib (it changes the CAN bus
+logging layout mdflib writes) that is not on any branch of the upstream repository.
+
+1. Check out the submodule (a plain clone leaves third_party/mdflib empty, the build scripts
+   below will also do this for you):
+
+   ```sh
+   git submodule update --init third_party/mdflib
+   ```
+
+2. You need CMake 3.15 or newer and the **same compiler your Qt kit uses**. mdflib is built as a
+   static C++ library, so one built by a different compiler will not link.
+3. mdflib needs zlib and expat:
+   * Windows (MinGW): the MinGW-Builds toolchain already ships static copies in `opt/` and
+     `x86_64-w64-mingw32/`, nothing to install.
+   * Linux: `sudo apt install zlib1g-dev libexpat1-dev` (or your distribution's equivalent).
+   * macOS: both come with the macOS SDK (Xcode or the Command Line Tools).
+4. Build mdflib:
+   * Windows: `.\tools\build_mdflib.ps1` (pass `-MinGWDir` if MinGW is not in `C:\Program Files\mingw64`)
+   * Linux / macOS: `bash tools/build_mdflib.sh`
+5. Re-run qmake and do a clean rebuild (`make clean` then `make`, or `mingw32-make` on Windows),
+   otherwise the already compiled
+   framefileio.cpp is reused and still has no MDF4 support.
+
+qmake prints `ASAM MDF4 (.mf4) support: ON` or `OFF` (with the reason) when it runs. Once mdflib
+is built it is picked up automatically. `qmake CONFIG+=mdf4` forces it on, so a missing or broken
+mdflib becomes a build error instead of quietly leaving MF4 out, and `qmake CONFIG+=nomdf4`
+forces it off. With MinGW on Windows, if your static zlib or expat live somewhere else pass
+`MDF4_ZLIB_DIR=<dir with libz.a>` and `MDF4_EXPAT_DIR=<dir with libexpat.a>` to qmake.
+
+To check that it worked, open File > Load Log File - "ASAM MDF4" should be in the list of file types.
+
+On Windows zlib and expat are linked statically, so MF4 support adds no extra DLLs. Only GCC-family
+kits are supported (MinGW on Windows, GCC on Linux, clang on macOS). The MSVC and llvm-mingw kits
+are not supported.
+
 ## What to do if your compile failed?
 
 The very first thing to do is try:
@@ -116,3 +165,13 @@ signal by juli from the Noun Project
 signal by yudi from the Noun Project
 
 Death by Adrien Coquet from the Noun Project
+
+ASAM MDF4 support (only when built, see above) uses:
+
+mdflib by Ingemar Hedvall (MIT license) - https://github.com/ihedvall/mdflib
+
+Expat XML parser by the Expat maintainers (MIT license) - https://libexpat.github.io/
+
+zlib by Jean-loup Gailly and Mark Adler (zlib license) - https://zlib.net/
+
+The full license texts are in THIRD_PARTY_NOTICES.txt.

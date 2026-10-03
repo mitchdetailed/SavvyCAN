@@ -1,0 +1,29 @@
+# Expected frames in asammdf_420_remote_master.mf4
+# Produced by independent readers (not mdflib): asammdf 8.2.9 reading each CAN_* channel with conversions
+#   applied, cross-checked against python-can 4.6.1 MF4Reader.
+# HD block: abs_time_ns=1718446830000000000 tz_offset_min=0 dst_offset_min=0 time_flags=1 (LOCAL_TIME)
+# Start time as asammdf reports it: 2024-06-15T10:20:30
+# LOCAL_TIME: abs_time is a wall clock reading with no zone. asammdf/python-can turn it into UTC
+#   with the zone of the machine that reads the file, so abs_us_utc below is only right for the
+#   generating machine (Central Daylight Time, UTC-0500 on that date). Elsewhere expect
+#   QDateTime(QDate(2024,6,15), QTime(10,20,30) /*local time*/).toMSecsSinceEpoch()*1000 + rel_us.
+# Same frames and HD start time as pycan_mixed.mf4, converted by asammdf to MDF 4.20 with compression=2:
+#   each CAN channel group has cg_flags BusEvent|RemoteMaster (0x0A) and takes its time stamps from a
+#   separate master-only channel group. BusChannel is 0-based exactly as in pycan_mixed.mf4.
+# Columns:
+#   abs_us_utc  absolute time, microseconds since the Unix epoch (UTC), as the reader computes it
+#   rel_us      microseconds after the HD start time
+#   bus         the raw BusChannel value stored in the file (= python-can 'channel'), see the note above
+#               for how SavvyCAN numbers it
+#   id          hex; ext 0/1 ('?' = the file does not say); type D=data R=remote E=error;
+#               fd (EDL) / brs / esi 0/1; dir Rx/Tx
+#   len         payload bytes (remote frames: requested DLC length, payload zero filled as SavvyCAN does)
+abs_us_utc,rel_us,bus,id,ext,type,fd,brs,esi,dir,len,payload
+1718464830001000,1000,0,123,0,D,0,0,0,Rx,4,DEADBEEF
+1718464830002500,2500,1,18FEF100,1,D,0,0,0,Rx,8,0102030405060708
+1718464830004000,4000,0,7FF,0,R,0,0,0,Rx,4,00000000
+1718464830005125,5125,1,321,0,D,1,1,0,Rx,64,0815222F3C495663707D8A97A4B1BECBD8E5F2FF0C192633404D5A6774818E9BA8B5C2CFDCE9F603101D2A3744515E6B7885929FACB9C6D3E0EDFA0714212E3B
+1718464830006250,6250,0,1ABCDE,1,D,1,0,1,Rx,12,0F1C293643505D6A7784919E
+1718464830007777,7777,1,456,0,D,0,0,0,Tx,3,A1B2C3
+1718464830009001,9001,1,0,1,E,0,0,0,Rx,0,
+1718464830123457,123457,0,7E8,0,D,0,0,0,Rx,8,04410D3200000000

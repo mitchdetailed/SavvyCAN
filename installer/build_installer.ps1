@@ -10,6 +10,13 @@
     The staged deploy\ tree is what the installer ships, so anything the app
     loads at runtime has to land there - that includes libusb-1.0.dll, the MinGW
     runtime DLLs and the help\ folder, none of which windeployqt knows about.
+    THIRD_PARTY_NOTICES.txt goes along with them.
+
+    The release build has to include ASAM MDF4 (.mf4) support. That only happens
+    when mdflib has been built first (tools\build_mdflib.ps1) - qmake then turns
+    it on by itself. A build without it still compiles fine and just lacks .mf4
+    in the file dialogs, so the script checks the binary and stops rather than
+    package that by accident.
 
 .PARAMETER QtDir
     Qt kit directory containing bin\qmake.exe. Defaults to the 6.7.2 MinGW kit.
@@ -20,15 +27,25 @@
 .PARAMETER SkipBuild
     Reuse an existing build directory instead of recompiling.
 
+.PARAMETER AllowNoMdf4
+    Package the build even if SavvyCAN.exe was compiled without ASAM MDF4
+    (.mf4) support. Without this switch the script stops with an error so a
+    build that is missing MDF4 is not shipped by accident.
+
 .EXAMPLE
     .\installer\build_installer.ps1
+
+.EXAMPLE
+    .\installer\build_installer.ps1 -AllowNoMdf4
+    Builds an installer without .mf4 support, e.g. when mdflib is not available.
 #>
 [CmdletBinding()]
 param(
     [string]$QtDir   = 'C:\Qt\6.7.2\mingw_64',
     [string]$MakeExe = 'C:\Program Files\mingw64\bin\mingw32-make.exe',
     [string]$IsccExe = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$AllowNoMdf4
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +62,15 @@ function Assert-Tool([string]$Path, [string]$What) {
     if (-not (Test-Path -LiteralPath $Path)) {
         throw "$What not found at '$Path'. Pass the right path via -QtDir/-MakeExe/-IsccExe."
     }
+}
+
+# True when the file contains $Text as plain ASCII bytes. ASCII decoding maps
+# every byte to exactly one char (anything above 0x7F becomes '?'), so the
+# binary data around the string cannot swallow or shift it.
+function Test-BinaryContainsText([string]$Path, [string]$Text) {
+    $bytes    = [System.IO.File]::ReadAllBytes($Path)
+    $haystack = [System.Text.Encoding]::ASCII.GetString($bytes)
+    return $haystack.IndexOf($Text, [System.StringComparison]::Ordinal) -ge 0
 }
 
 Assert-Tool $QMake       'qmake'
@@ -73,6 +99,20 @@ if (-not $SkipBuild) {
 
 $BuiltExe = Join-Path $BuildDir 'release\SavvyCAN.exe'
 if (-not (Test-Path -LiteralPath $BuiltExe)) { throw "Build produced no binary at '$BuiltExe'." }
+
+# MDF4 support is compiled in only when qmake found the mdflib static library
+# (see mdf4.pri), and a build without it succeeds just the same. The file dialog
+# filter tr("ASAM MDF4 (*.mf4 *.MF4)") in framefileio.cpp is only present when
+# MDF4_SUPPORT was defined, so its text in the binary is the proof.
+if (Test-BinaryContainsText $BuiltExe 'ASAM MDF4') {
+    Write-Host '    ASAM MDF4 (.mf4) support: present'
+} elseif ($AllowNoMdf4) {
+    Write-Warning "'$BuiltExe' has no ASAM MDF4 (.mf4) support - packaging it anyway because of -AllowNoMdf4."
+} else {
+    throw ("'$BuiltExe' was built without ASAM MDF4 (.mf4) support. Run .\tools\build_mdflib.ps1, " +
+           "then build again without -SkipBuild (qmake has to be re-run and framefileio.cpp recompiled). " +
+           "Pass -AllowNoMdf4 to package it without MF4 support anyway.")
+}
 
 # --------------------------------------------------------------- stage
 Write-Host '==> Staging deploy\' -ForegroundColor Cyan
@@ -120,6 +160,10 @@ foreach ($ts in Get-ChildItem (Join-Path $RepoRoot 'translations') -Filter *.ts)
 # HelpWindow::showHelp reads applicationDirPath()/help/<file>, so these markdown
 # files have to ship or every Help button opens a blank page.
 Copy-Item -Recurse -Force -LiteralPath (Join-Path $RepoRoot 'help') -Destination (Join-Path $DeployDir 'help')
+
+# License texts for the bundled third party code (mdflib, expat and zlib are
+# linked into the exe when MDF4 is on, libusb and Qt ship as DLLs).
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.txt') -Destination $DeployDir
 
 # Sanity check: everything the exe imports must resolve inside deploy\
 $required = @('SavvyCAN.exe', 'libusb-1.0.dll', 'libgcc_s_seh-1.dll', 'libstdc++-6.dll',

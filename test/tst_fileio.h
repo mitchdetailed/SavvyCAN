@@ -43,10 +43,29 @@ private slots:
     //...but must still recognise the real thing
     void probesAcceptTheirOwnFormat();
 
+    /* ASAM MDF4 (.mf4). Every one of these skips itself when SavvyCAN is built without
+     * MDF4_SUPPORT. The fixtures come from data/mdf4 (see make_fixtures.py there). */
+    void mdf4RoundTrip();
+    void mdf4RelativeTimestamps();
+    void mdf4OverwriteReplacesFile();
+    void mdf4NonAsciiPath();
+    void mdf4ErrorFrames();
+    void mdf4RejectsJunk();
+    void mdf4RejectsJunk_data();
+    void mdf4TruncatedFileDoesNotCrash();
+    void mdf4KeepsExistingFramesOnFailure();
+    void mdf4AppendsAfterExistingFrames();
+    //files written by other tools (python-can, asammdf), compared with independent readers
+    void mdf4Fixtures();
+    void mdf4Fixtures_data();
+    void mdf4AutodetectAnyExtension();
+
 private:
     QTemporaryDir mDir;
     QString path(const QString &name) const;
     void writeFile(const QString &name, const QByteArray &data);
+    //copies a fixture out of the :/mdf4 resource into mDir, returns its path or an empty string
+    QString copyFixture(const QString &fixture, const QString &asName = QString());
 };
 
 #endif // TST_FILEIO_H

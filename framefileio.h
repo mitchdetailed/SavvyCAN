@@ -83,6 +83,7 @@ public:
     static bool isCANServerFile(QString filename);
     static bool isWiresharkFile(QString filename);
     static bool isWiresharkSocketCANFile(QString filename);
+    static bool isMDF4File(QString filename);
 
     static bool saveCRTDFile(QString, const QVector<CANFrame>*);
     static bool saveNativeCSVFile(QString, const QVector<CANFrame>*);
